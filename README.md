@@ -19,13 +19,15 @@ national-power-platform/
 │   │   ├── auth.py              # Login and operator access-request endpoints
 │   │   ├── models.py            # Upload, payload hydration, activation, listing, deletion
 │   │   └── simulations.py       # Power flow, load sharing, cascade, dynamics, multi-machine
-│   └── services/
-│       ├── parser.py            # MATPOWER (.m) and pandapower (.json) parsers
-│       ├── power_flow.py        # Multi-stage AC power flow solver + planning sandbox
-│       ├── cascade.py           # Sequential thermal cascade and NetworkX island detection
-│       ├── load_sharing.py      # Decentralized governor droop pickup and parallel sharing
-│       ├── dynamics.py          # COI frequency response (RK2) and 4-stage UFLS
-│       └── multi_machine.py     # Classical multi-machine swing equations & binary-search CCT
+│   ├── services/
+│   │   ├── security.py          # PBKDF2 hashing, HS256 JWT tokens, and admin auth dependency
+│   │   ├── parser.py            # MATPOWER (.m) (with transformers) and pandapower (.json) parsers
+│   │   ├── power_flow.py        # Multi-stage AC solver + element overrides + planning sandbox
+│   │   ├── cascade.py           # Sequential thermal cascade and NetworkX island detection
+│   │   ├── load_sharing.py      # Decentralized governor droop pickup and parallel sharing
+│   │   ├── dynamics.py          # COI frequency response (RK2) and 4-stage UFLS
+│   │   └── multi_machine.py     # Classical multi-machine swing equations & binary-search CCT
+│   └── tests/                   # Automated pytest suite (parser, power flow, dynamics, auth)
 │
 └── frontend/                    # Next.js (App Router) + React 19 + TypeScript + Tailwind CSS
     └── src/
@@ -111,6 +113,8 @@ Open `http://localhost:3000`.
 | `CORS_ORIGINS` | No | `*` | Comma-separated allowed browser origins |
 | `ADMIN_EMAIL` | No | — | Optional seed administrator email for backend auth fallback |
 | `ADMIN_PASSWORD` | No | — | Password paired with `ADMIN_EMAIL` |
+| `AUTH_SECRET` | No | Auto-generated | Secret key used to sign backend HS256 bearer session tokens |
+| `SUPABASE_JWT_SECRET` | No | — | Optional Supabase JWT secret for verifying Supabase Auth tokens on admin routes |
 
 ### Frontend (`national-power-platform/frontend/.env.local`)
 

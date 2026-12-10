@@ -1,12 +1,13 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
+import Image from 'next/image';
 import { Check, X, UserCheck, RefreshCw, Clock } from 'lucide-react';
 import { useAuth } from '@/components/layout/AppShell';
 import {
   AccessRequestRecord,
   fetchAllPlatformAccessRequests,
-  persistPlatformAccessRequest,
+  updatePlatformAccessRequestAdmin,
 } from '@/lib/auth';
 
 interface TeamMember {
@@ -57,10 +58,13 @@ const TRIANGLE_ROW_3: TeamMember[] = [
 
 const MemberCard: React.FC<{ member: TeamMember }> = ({ member }) => (
   <div className="w-64 sm:w-72 rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-sm flex flex-col">
-    <div className="h-64 w-full bg-slate-100 overflow-hidden">
-      <img
+    <div className="h-64 w-full bg-slate-100 overflow-hidden relative">
+      <Image
         src={member.photo}
         alt={member.name}
+        width={288}
+        height={256}
+        unoptimized
         className="h-full w-full object-cover object-top"
       />
     </div>
@@ -110,7 +114,7 @@ export const AdminTab: React.FC = () => {
       r.email.toLowerCase() === email.toLowerCase() ? updatedRecord : r
     );
     setRequests(updatedList);
-    await persistPlatformAccessRequest(updatedRecord, updatedList);
+    await updatePlatformAccessRequestAdmin(updatedRecord, updatedList);
   };
 
   const filtered = requests.filter((r) => (filter === 'all' ? true : r.status === filter));

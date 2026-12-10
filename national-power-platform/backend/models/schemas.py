@@ -35,8 +35,72 @@ class NewGenElement(BaseModel):
     p_max_mw: float = Field(default=225.0, gt=0)
 
 
+class BusOverrideElement(BaseModel):
+    """Per-bus operational override applied before AC power flow."""
+
+    name: Optional[str] = None
+    vn_kv: Optional[float] = Field(default=None, gt=0)
+    zone: Optional[str] = None
+    v_pu_setpoint: Optional[float] = Field(default=None, ge=0.80, le=1.20)
+    shunt_mvar: Optional[float] = None
+    in_service: Optional[bool] = None
+
+
+class LineOverrideElement(BaseModel):
+    """Per-branch physical/rating override applied before AC power flow."""
+
+    name: Optional[str] = None
+    length_km: Optional[float] = Field(default=None, gt=0)
+    r_ohm_per_km: Optional[float] = Field(default=None, ge=0)
+    x_ohm_per_km: Optional[float] = Field(default=None, gt=0)
+    thermal_rating_mw: Optional[float] = Field(default=None, gt=0)
+    in_service: Optional[bool] = None
+
+
+class GeneratorOverrideElement(BaseModel):
+    """Per-generator dispatch and prime-mover physics override."""
+
+    busId: Optional[int] = None
+    name: Optional[str] = None
+    primeMover: Optional[str] = None
+    ratedMw: Optional[float] = Field(default=None, gt=0)
+    activeMw: Optional[float] = Field(default=None, ge=0)
+    vmPu: Optional[float] = Field(default=None, ge=0.85, le=1.15)
+    waterIntakeM3s: Optional[float] = Field(default=None, ge=0)
+    netHeadM: Optional[float] = Field(default=None, ge=0)
+    turbineEfficiency: Optional[float] = Field(default=None, ge=10, le=100)
+    gasPressureBar: Optional[float] = Field(default=None, ge=0)
+    ambientTempC: Optional[float] = None
+    irradianceWm2: Optional[float] = Field(default=None, ge=0)
+    cloudCoverPct: Optional[float] = Field(default=None, ge=0, le=100)
+    inertiaH: Optional[float] = Field(default=None, ge=0.5, le=20.0)
+    droopPercent: Optional[float] = Field(default=None, ge=0.5, le=20.0)
+    inService: Optional[bool] = None
+
+
+class LoadOverrideElement(BaseModel):
+    """Per-bus load demand and protection override."""
+
+    busId: Optional[int] = None
+    name: Optional[str] = None
+    pMw: Optional[float] = Field(default=None, ge=0)
+    qMvar: Optional[float] = None
+    powerFactor: Optional[float] = Field(default=None, ge=0.5, le=1.0)
+    criticalInfrastructure: Optional[str] = None
+    uflsProtected: Optional[bool] = None
+    inService: Optional[bool] = None
+
+
+class WideAreaScenarioElement(BaseModel):
+    """Grid-wide natural or cyber-physical disruption scenario."""
+
+    activeEvent: str = "NONE"
+    severityPercent: float = Field(default=30.0, ge=0.0, le=100.0)
+    autoRecoveryEnabled: bool = True
+
+
 class PowerFlowVariables(BaseModel):
-    """Operational deck parameters and sandbox planning additions for AC power flow."""
+    """Operational deck parameters, element overrides, and planning additions for AC power flow."""
 
     loadMultiplier: float = Field(default=1.0, ge=0.2, le=3.0)
     targetPowerFactor: float = Field(default=0.90, ge=0.70, le=1.0)
@@ -46,6 +110,14 @@ class PowerFlowVariables(BaseModel):
     newBuses: List[NewBusElement] = Field(default_factory=list)
     newLines: List[NewLineElement] = Field(default_factory=list)
     newGenerators: List[NewGenElement] = Field(default_factory=list)
+    disabledBuses: List[int] = Field(default_factory=list)
+    disabledGenerators: List[int] = Field(default_factory=list)
+    disabledLoads: List[int] = Field(default_factory=list)
+    busOverrides: Dict[int, BusOverrideElement] = Field(default_factory=dict)
+    lineOverrides: Dict[int, LineOverrideElement] = Field(default_factory=dict)
+    generatorOverrides: Dict[int, GeneratorOverrideElement] = Field(default_factory=dict)
+    loadOverrides: Dict[int, LoadOverrideElement] = Field(default_factory=dict)
+    wideAreaScenario: Optional[WideAreaScenarioElement] = None
 
 
 class PowerFlowRequest(BaseModel):
@@ -99,6 +171,8 @@ class MultiMachineRequest(BaseModel):
     fault_duration_ms: float = Field(default=80.0, ge=10.0, le=600.0)
     sim_duration_s: float = Field(default=4.0, ge=1.5, le=15.0)
     calc_cct: bool = True
+    # Optional per-bus generator inertia H (s) overrides from the Operational Deck (keyed by bus ID string)
+    inertia_overrides: Dict[str, float] = Field(default_factory=dict)
 
 
 class LoadPayloadRequest(BaseModel):
@@ -131,3 +205,10 @@ class AccessRequestPayload(BaseModel):
     role: str = "user"
     status: str = "pending"
     created_at: Optional[str] = None
+
+
+class AccessRequestUpdatePayload(BaseModel):
+    """Admin-only update payload for approving, rejecting, or promoting a user."""
+
+    role: Optional[str] = None
+    status: Optional[str] = None

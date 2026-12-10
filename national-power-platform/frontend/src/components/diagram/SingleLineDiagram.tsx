@@ -12,6 +12,10 @@ import {
   X,
   Compass,
   Power,
+  ZoomIn,
+  ZoomOut,
+  Play,
+  Tag,
 } from 'lucide-react';
 import { BusData, LineData } from '@/types/grid';
 
@@ -31,8 +35,18 @@ interface Point {
   y: number;
 }
 
-/** Ray-box intersection clipping a line endpoint cleanly against a 76x9 px busbar rectangle. */
-function getBusBorderPoint(center: Point, target: Point, halfW = 38, halfH = 5): Point {
+interface BranchGeometry {
+  pathData: string;
+  reversePathData: string;
+  anchorX: number;
+  anchorY: number;
+  badgeAngleDeg: number;
+  textFlipped: boolean;
+  pixelLength: number;
+}
+
+/** Clips a segment endpoint cleanly onto a busbar rectangle centered at `center`. */
+function getBusBorderPoint(center: Point, target: Point, halfW = 42, halfH = 4): Point {
   const dx = target.x - center.x;
   const dy = target.y - center.y;
   if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) return center;
@@ -86,12 +100,20 @@ function serializeSvgWithBounds(svgEl: SVGSVGElement): string {
   const clone = svgEl.cloneNode(true) as SVGSVGElement;
   const rect = svgEl.getBoundingClientRect();
   const width = Math.max(1200, Math.round(rect.width || 1200));
-  const height = Math.max(850, Math.round(rect.height || 850));
+  const height = Math.max(820, Math.round(rect.height || 820));
   clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
   clone.setAttribute('width', String(width));
   clone.setAttribute('height', String(height));
   clone.setAttribute('viewBox', `0 0 ${width} ${height}`);
   return new XMLSerializer().serializeToString(clone);
+}
+
+/** Returns nominal voltage stroke color matching IEEE multi-kV schematic conventions. */
+function voltageClassColor(vnKv?: number): string {
+  if (!vnKv) return '#0f172a';
+  if (vnKv >= 300) return '#1e293b';
+  if (vnKv >= 100) return '#0369a1';
+  return '#475569';
 }
 
 export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
@@ -104,8 +126,11 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   setSelectedBusId,
   modelName,
 }) => {
-  const [viewStyle, setViewStyle] = useState<'direct' | 'orthogonal'>('direct');
+  const [viewStyle, setViewStyle] = useState<'orthogonal' | 'direct'>('orthogonal');
+  const [animateFlow, setAnimateFlow] = useState<boolean>(true);
+  const [showFlowLabels, setShowFlowLabels] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [hoveredLineId, setHoveredLineId] = useState<number | null>(null);
 
   // Viewport transform state
   const [scale, setScale] = useState<number>(0.85);
@@ -113,7 +138,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const panStartRef = useRef<Point>({ x: 0, y: 0 });
 
-  // Draggable bus coordinates (persisted per model in localStorage)
+  // Draggable bus coordinates (strictly locked across breaker toggles and re-solves)
   const [busPositions, setBusPositions] = useState<Record<number, Point>>({});
   const busPositionsRef = useRef<Record<number, Point>>({});
   const busesRef = useRef<BusData[]>(buses);
@@ -145,11 +170,20 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     () => (selectedBusId === null ? null : buses.find((b) => b.id === selectedBusId) ?? null),
     [buses, selectedBusId]
   );
+  const hoveredLine = useMemo(
+    () => (hoveredLineId === null ? null : lines.find((l) => l.id === hoveredLineId) ?? null),
+    [lines, hoveredLineId]
+  );
+  const busById = useMemo(() => {
+    const map = new Map<number, BusData>();
+    buses.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [buses]);
 
   /**
    * Computes a compact force-directed busbar layout with BFS circular seeding,
-   * adaptive iteration limits, and bounding-box separation so large (300+ bus)
-   * networks render smoothly without blocking the main thread.
+   * edge-uncrossing, and bounding-box separation. Always uses ALL canonical branches
+   * (regardless of tripped/open breaker state) so topology distances stay deterministic.
    */
   const computeLayout = useCallback((): Record<number, Point> => {
     const currentBuses = busesRef.current;
@@ -164,7 +198,9 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     const edgePairs: [number, number][] = [];
     const seenEdges = new Set<string>();
 
-    currentLines.forEach((l) => {
+    // Sort branches canonically by ID so layout is deterministic regardless of service state
+    const sortedLines = [...currentLines].sort((a, b) => a.id - b.id);
+    sortedLines.forEach((l) => {
       const u = idToIndex.get(l.from_bus);
       const v = idToIndex.get(l.to_bus);
       if (u !== undefined && v !== undefined && u !== v) {
@@ -178,7 +214,6 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       }
     });
 
-    // BFS ordering places topologically close substations near each other on the initial ring
     const visited = new Set<number>();
     const bfsOrder: number[] = [];
     for (let i = 0; i < N; i++) {
@@ -197,9 +232,9 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       }
     }
 
-    const radius = N <= 8 ? 130 : Math.min(480, N * 8);
-    const cx = 800;
-    const cy = 550;
+    const radius = N <= 8 ? 160 : Math.min(540, N * 10);
+    const cx = 820;
+    const cy = 540;
 
     const posArr: Point[] = Array.from({ length: N }, () => ({ x: 0, y: 0 }));
     bfsOrder.forEach((nodeIdx, orderIdx) => {
@@ -210,12 +245,12 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       };
     });
 
-    const idealEdgeLen = N <= 8 ? 130 : Math.max(85, 125 - N * 0.35);
+    const idealEdgeLen = N <= 8 ? 175 : Math.max(115, 155 - N * 0.35);
     const kSq = idealEdgeLen * idealEdgeLen;
-    const iterations = N > 120 ? 60 : N > 30 ? 110 : 85;
-    let temp = Math.min(130, radius * 0.7);
+    const iterations = N > 120 ? 60 : N > 30 ? 110 : 90;
+    let temp = Math.min(145, radius * 0.7);
     const dt = temp / iterations;
-    const minEdgeDist = 55;
+    const minEdgeDist = 65;
     const enableNodeEdgeRepulsion = N <= 150;
     const enableEdgeUncrossing = edgePairs.length <= 150;
 
@@ -223,16 +258,15 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       const dispX = new Float64Array(N);
       const dispY = new Float64Array(N);
 
-      // Node-node repulsion (symmetric pair pass with AABB early reject)
       for (let i = 0; i < N; i++) {
         const ix = posArr[i].x;
         const iy = posArr[i].y;
         for (let j = i + 1; j < N; j++) {
           const dx = ix - posArr[j].x;
           const dy = iy - posArr[j].y;
-          if (Math.abs(dx) > 600 || Math.abs(dy) > 600) continue;
+          if (Math.abs(dx) > 650 || Math.abs(dy) > 650) continue;
           const dist = Math.hypot(dx, dy) || 1.0;
-          if (dist < 600) {
+          if (dist < 650) {
             const f = kSq / dist;
             const fx = (dx / dist) * f;
             const fy = (dy / dist) * f;
@@ -244,7 +278,6 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         }
       }
 
-      // Spring attraction along connected transmission corridors
       for (let e = 0; e < edgePairs.length; e++) {
         const [u, v] = edgePairs[e];
         const dx = posArr[v].x - posArr[u].x;
@@ -259,7 +292,6 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         dispY[v] -= fy;
       }
 
-      // Node-to-edge clearance push (medium/small grids)
       if (enableNodeEdgeRepulsion) {
         for (let e = 0; e < edgePairs.length; e++) {
           const [u, v] = edgePairs[e];
@@ -304,7 +336,6 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         }
       }
 
-      // Edge-to-edge uncrossing pass (small/medium grids)
       if (enableEdgeUncrossing) {
         for (let i = 0; i < edgePairs.length; i++) {
           const [u1, v1] = edgePairs[i];
@@ -348,10 +379,10 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       temp -= dt;
     }
 
-    // Bounding-box overlap separation so busbar labels never collide
-    const minDx = 92;
-    const minDy = 55;
-    const sepPasses = N > 120 ? 12 : 24;
+    // Generous horizontal & vertical separation so IEEE labels and flow pills never collide
+    const minDx = 128;
+    const minDy = 82;
+    const sepPasses = N > 120 ? 14 : 26;
     for (let pass = 0; pass < sepPasses; pass++) {
       let moved = false;
       for (let i = 0; i < N; i++) {
@@ -365,12 +396,12 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             const overlapX = minDx - absDx;
             const overlapY = minDy - absDy;
             if (overlapX < overlapY) {
-              const pushX = overlapX / 2 + 2;
+              const pushX = overlapX / 2 + 3;
               const sign = dx >= 0 ? 1 : -1;
               posArr[j].x += sign * pushX;
               posArr[i].x -= sign * pushX;
             } else {
-              const pushY = overlapY / 2 + 2;
+              const pushY = overlapY / 2 + 3;
               const sign = dy >= 0 ? 1 : -1;
               posArr[j].y += sign * pushY;
               posArr[i].y -= sign * pushY;
@@ -406,16 +437,16 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       if (p.y > maxY) maxY = p.y;
     });
 
-    const w = maxX - minX + 220;
-    const h = maxY - minY + 220;
+    const w = maxX - minX + 240;
+    const h = maxY - minY + 240;
     const containerW = containerRef.current?.clientWidth || 1200;
-    const containerH = containerRef.current?.clientHeight || 850;
+    const containerH = containerRef.current?.clientHeight || 820;
 
     const fitScale = Math.min(containerW / w, containerH / h, 1.25);
-    const newScale = Math.max(0.3, fitScale);
+    const newScale = Math.max(0.28, fitScale);
     const newPan = {
-      x: (containerW - w * newScale) / 2 - minX * newScale + 110 * newScale,
-      y: (containerH - h * newScale) / 2 - minY * newScale + 110 * newScale,
+      x: (containerW - w * newScale) / 2 - minX * newScale + 120 * newScale,
+      y: (containerH - h * newScale) / 2 - minY * newScale + 120 * newScale,
     };
 
     setScale(newScale);
@@ -424,30 +455,86 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     panRef.current = newPan;
   }, []);
 
-  // Recompute layout only when the model or bus count changes (not on breaker toggles)
+  /** Zooms smoothly around the center of the viewport canvas. */
+  const zoomByFactor = useCallback((factor: number) => {
+    const container = containerRef.current;
+    const cx = (container?.clientWidth || 1200) / 2;
+    const cy = (container?.clientHeight || 820) / 2;
+    const currScale = scaleRef.current;
+    const currPan = panRef.current;
+    const nextScale = Math.min(3.5, Math.max(0.25, currScale * factor));
+    const worldX = (cx - currPan.x) / currScale;
+    const worldY = (cy - currPan.y) / currScale;
+    const nextPan = {
+      x: cx - worldX * nextScale,
+      y: cy - worldY * nextScale,
+    };
+    setScale(nextScale);
+    setPan(nextPan);
+    scaleRef.current = nextScale;
+    panRef.current = nextPan;
+  }, []);
+
+  // Recompute layout ONLY when switching models or placing genuinely brand-new buses
+  // (NEVER re-runs on breaker trips, reclosures, or AC re-solves!)
+  const busIdSignature = useMemo(
+    () =>
+      buses
+        .map((b) => b.id)
+        .sort((a, b) => a - b)
+        .join(','),
+    [buses]
+  );
+
   useEffect(() => {
-    if (!buses || buses.length === 0) return;
+    if (!busesRef.current || busesRef.current.length === 0) return;
 
     const isNewModel = currentModelRef.current !== modelName;
     currentModelRef.current = modelName;
-    const storageKey = `nesi_sld_pos_${modelName || 'default'}`;
+    const storageKey = `ml4ps_sld_pos_v2_${modelName || 'default'}`;
+
+    const existing = busPositionsRef.current;
+    const currentBusList = busesRef.current;
 
     if (
       !isNewModel &&
-      Object.keys(busPositionsRef.current).length >= buses.length &&
-      buses.every((b) => busPositionsRef.current[b.id] !== undefined)
+      Object.keys(existing).length > 0 &&
+      currentBusList.every((b) => existing[b.id] !== undefined)
     ) {
       return;
     }
 
     let fitTimer: ReturnType<typeof setTimeout> | null = null;
     const frameId = requestAnimationFrame(() => {
+      // If same model gained newly planned buses, keep every existing bus locked in place
+      if (!isNewModel && Object.keys(existing).length > 0) {
+        const merged = { ...existing };
+        const pts = Object.values(existing);
+        const maxX = pts.reduce((m, p) => Math.max(m, p.x), 800);
+        const avgY = pts.reduce((s, p) => s + p.y, 0) / Math.max(1, pts.length);
+        let added = 0;
+        currentBusList.forEach((b) => {
+          if (merged[b.id] === undefined) {
+            merged[b.id] = { x: Math.round(maxX + 160), y: Math.round(avgY + added * 95) };
+            added++;
+          }
+        });
+        busPositionsRef.current = merged;
+        setBusPositions(merged);
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(merged));
+          } catch {}
+        }
+        return;
+      }
+
       if (typeof window !== 'undefined') {
         const saved = localStorage.getItem(storageKey);
         if (saved) {
           try {
             const parsed = JSON.parse(saved);
-            if (buses.every((b) => parsed[b.id] !== undefined)) {
+            if (currentBusList.every((b) => parsed[b.id] !== undefined)) {
               busPositionsRef.current = parsed;
               setBusPositions(parsed);
               if (isNewModel) {
@@ -475,7 +562,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       cancelAnimationFrame(frameId);
       if (fitTimer) clearTimeout(fitTimer);
     };
-  }, [modelName, buses, computeLayout, handleAutoFit]);
+  }, [modelName, busIdSignature, computeLayout, handleAutoFit]);
 
   // Non-passive wheel zoom centered on cursor
   useEffect(() => {
@@ -579,7 +666,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         if (typeof window !== 'undefined' && modelName) {
           try {
             localStorage.setItem(
-              `nesi_sld_pos_${modelName}`,
+              `ml4ps_sld_pos_v2_${modelName}`,
               JSON.stringify(busPositionsRef.current)
             );
           } catch {}
@@ -620,14 +707,14 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
   const handleResetLayout = () => {
     if (typeof window !== 'undefined' && modelName) {
-      localStorage.removeItem(`nesi_sld_pos_${modelName}`);
+      localStorage.removeItem(`ml4ps_sld_pos_v2_${modelName}`);
     }
     const fresh = computeLayout();
     setBusPositions(fresh);
     busPositionsRef.current = fresh;
     if (typeof window !== 'undefined' && modelName) {
       try {
-        localStorage.setItem(`nesi_sld_pos_${modelName}`, JSON.stringify(fresh));
+        localStorage.setItem(`ml4ps_sld_pos_v2_${modelName}`, JSON.stringify(fresh));
       } catch {}
     }
     setTimeout(handleAutoFit, 60);
@@ -694,17 +781,19 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       rows.push(
         `BUS,#${b.id},"${b.name.replace(/"/g, '""')}",-,-,${b.p_mw ?? 0},-,${(b.v_pu ?? 1.0).toFixed(
           3
-        )},${(b.va_deg ?? 0.0).toFixed(2)},OPERATIONAL`
+        )},${(b.va_deg ?? 0.0).toFixed(2)},${b.in_service === false ? 'ISOLATED' : 'OPERATIONAL'}`
       );
     });
     lines.forEach((l) => {
-      const isTripped = trippedSet.has(l.id);
+      const isTripped = trippedSet.has(l.id) || l.in_service === false;
       const flow = l.flow_mw ?? l.p_mw ?? 0;
       const load = l.loading_percent ?? 0;
       rows.push(
-        `LINE,#${l.id},"${l.name.replace(/"/g, '""')}",#${l.from_bus},#${l.to_bus},${
-          isTripped ? 0 : flow.toFixed(1)
-        },${isTripped ? 0 : load.toFixed(1)}%,-,-,${isTripped ? 'TRIPPED' : 'IN_SERVICE'}`
+        `${l.is_transformer ? 'TRANSFORMER' : 'LINE'},#${l.id},"${l.name.replace(/"/g, '""')}",#${
+          l.from_bus
+        },#${l.to_bus},${isTripped ? 0 : flow.toFixed(1)},${
+          isTripped ? 0 : load.toFixed(1)
+        }%,-,-,${isTripped ? 'OPEN' : 'IN_SERVICE'}`
       );
     });
 
@@ -717,7 +806,32 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  // Pre-index neighbor bus IDs once per topology (O(E) instead of O(N*E) per drag frame)
+  // Canonical topology maps sorted by line ID — strictly independent of tripped/open state
+  // so opening a line NEVER shifts parallel circuit spacing, busbar widths, or decorator angles!
+  const canonicalTopologyKey = useMemo(
+    () =>
+      [...lines]
+        .sort((a, b) => a.id - b.id)
+        .map((l) => `${l.id}:${l.from_bus}-${l.to_bus}`)
+        .join('|'),
+    [lines]
+  );
+
+  const busHalfWidths = useMemo(() => {
+    const degree = new Map<number, number>();
+    lines.forEach((l) => {
+      degree.set(l.from_bus, (degree.get(l.from_bus) || 0) + 1);
+      degree.set(l.to_bus, (degree.get(l.to_bus) || 0) + 1);
+    });
+    const widths: Record<number, number> = {};
+    buses.forEach((b) => {
+      const deg = degree.get(b.id) || 1;
+      widths[b.id] = Math.min(62, Math.max(38, 28 + deg * 6));
+    });
+    return widths;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busIdSignature, canonicalTopologyKey]);
+
   const busNeighborsMap = useMemo(() => {
     const map = new Map<number, number[]>();
     lines.forEach((l) => {
@@ -727,7 +841,8 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       map.get(l.to_bus)!.push(l.from_bus);
     });
     return map;
-  }, [lines]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canonicalTopologyKey]);
 
   const busDecoratorAngles = useMemo(() => {
     const result: Record<number, { genAngle: number; loadAngle: number }> = {};
@@ -745,15 +860,17 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     return result;
   }, [buses, busNeighborsMap, busPositions]);
 
-  // Perpendicular lane offsets so parallel circuits between the same bus pair do not overlap
+  // Deterministic parallel lane offsets keyed by canonical sorted line IDs (immutable on trip/reclose)
   const multiLineOffsets = useMemo(() => {
     const corridorMap = new Map<string, number[]>();
-    lines.forEach((l) => {
-      const key =
-        l.from_bus < l.to_bus ? `${l.from_bus}_${l.to_bus}` : `${l.to_bus}_${l.from_bus}`;
-      if (!corridorMap.has(key)) corridorMap.set(key, []);
-      corridorMap.get(key)!.push(l.id);
-    });
+    [...lines]
+      .sort((a, b) => a.id - b.id)
+      .forEach((l) => {
+        const key =
+          l.from_bus < l.to_bus ? `${l.from_bus}_${l.to_bus}` : `${l.to_bus}_${l.from_bus}`;
+        if (!corridorMap.has(key)) corridorMap.set(key, []);
+        corridorMap.get(key)!.push(l.id);
+      });
 
     const offsetMap = new Map<number, number>();
     corridorMap.forEach((lineIds) => {
@@ -763,15 +880,143 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       });
     });
     return offsetMap;
-  }, [lines]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canonicalTopologyKey]);
+
+  /**
+   * Computes deterministic, busbar-anchored SVG geometry for every branch.
+   * Depends ONLY on busPositions, viewStyle, and canonical topology — NEVER on breaker state!
+   */
+  const branchGeometries = useMemo(() => {
+    const map = new Map<number, BranchGeometry>();
+    const sorted = [...lines].sort((a, b) => a.id - b.id);
+
+    // Pre-assign clean horizontal pin X slots on top/bottom faces for orthogonal routing
+    const pinSlotX = new Map<string, number>();
+    if (viewStyle === 'orthogonal') {
+      const busSides = new Map<string, Array<{ lineId: number; otherX: number }>>();
+      sorted.forEach((l) => {
+        const pA = busPositions[l.from_bus];
+        const pB = busPositions[l.to_bus];
+        if (!pA || !pB) return;
+        const sideA = pB.y >= pA.y ? 'bottom' : 'top';
+        const sideB = pA.y >= pB.y ? 'bottom' : 'top';
+        const keyA = `${l.from_bus}_${sideA}`;
+        const keyB = `${l.to_bus}_${sideB}`;
+        if (!busSides.has(keyA)) busSides.set(keyA, []);
+        if (!busSides.has(keyB)) busSides.set(keyB, []);
+        busSides.get(keyA)!.push({ lineId: l.id, otherX: pB.x });
+        busSides.get(keyB)!.push({ lineId: l.id, otherX: pA.x });
+      });
+
+      busSides.forEach((entries, sideKey) => {
+        const busId = Number(sideKey.split('_')[0]);
+        const bPos = busPositions[busId];
+        if (!bPos) return;
+        const halfW = (busHalfWidths[busId] ?? 40) - 8;
+        entries.sort((a, b) => a.otherX - b.otherX || a.lineId - b.lineId);
+        const count = entries.length;
+        entries.forEach((entry, idx) => {
+          const frac = count === 1 ? 0 : (idx / (count - 1)) * 2 - 1;
+          pinSlotX.set(`${entry.lineId}_${busId}`, bPos.x + frac * halfW);
+        });
+      });
+    }
+
+    sorted.forEach((line) => {
+      const rawPosA = busPositions[line.from_bus];
+      const rawPosB = busPositions[line.to_bus];
+      if (!rawPosA || !rawPosB) return;
+
+      const canonicalFlip = line.from_bus > line.to_bus ? -1 : 1;
+      const laneOffset = (multiLineOffsets.get(line.id) || 0) * canonicalFlip;
+      const halfWA = busHalfWidths[line.from_bus] ?? 40;
+      const halfWB = busHalfWidths[line.to_bus] ?? 40;
+
+      if (viewStyle === 'orthogonal') {
+        const xA = pinSlotX.get(`${line.id}_${line.from_bus}`) ?? rawPosA.x;
+        const xB = pinSlotX.get(`${line.id}_${line.to_bus}`) ?? rawPosB.x;
+        const yA = rawPosB.y >= rawPosA.y ? rawPosA.y + 3.5 : rawPosA.y - 3.5;
+        const yB = rawPosA.y >= rawPosB.y ? rawPosB.y + 3.5 : rawPosB.y - 3.5;
+
+        // Deterministic bend Y with fixed lane separation for parallel tracks
+        const rawMidY = (yA + yB) / 2;
+        const midY =
+          Math.abs(rawPosA.y - rawPosB.y) < 18
+            ? rawPosA.y + (laneOffset !== 0 ? laneOffset * 1.6 : -34)
+            : rawMidY + laneOffset * 0.65;
+
+        const pathData = `M ${xA} ${yA} L ${xA} ${midY} L ${xB} ${midY} L ${xB} ${yB}`;
+        const reversePathData = `M ${xB} ${yB} L ${xB} ${midY} L ${xA} ${midY} L ${xA} ${yA}`;
+        const seg1 = Math.abs(midY - yA);
+        const seg2 = Math.abs(xB - xA);
+        const seg3 = Math.abs(yB - midY);
+        const pixelLength = seg1 + seg2 + seg3;
+
+        // Place breaker/badge on the longest straight segment (always crisp 0° or 90°)
+        let anchorX = (xA + xB) / 2;
+        let anchorY = midY;
+        if (seg2 < 46 && seg1 >= seg2) {
+          anchorX = xA;
+          anchorY = (yA + midY) / 2;
+        }
+
+        map.set(line.id, {
+          pathData,
+          reversePathData,
+          anchorX,
+          anchorY,
+          badgeAngleDeg: 0,
+          textFlipped: false,
+          pixelLength,
+        });
+      } else {
+        // Direct mode: anchor parallel lines cleanly inside the busbar width (never floating!)
+        const cdx = rawPosB.x - rawPosA.x;
+        const cdy = rawPosB.y - rawPosA.y;
+        const cLen = Math.hypot(cdx, cdy) || 1;
+        const normX = -cdy / cLen;
+
+        const attachA = {
+          x: Math.max(rawPosA.x - halfWA + 4, Math.min(rawPosA.x + halfWA - 4, rawPosA.x + normX * laneOffset)),
+          y: rawPosA.y + (cdy >= 0 ? 3.5 : -3.5),
+        };
+        const attachB = {
+          x: Math.max(rawPosB.x - halfWB + 4, Math.min(rawPosB.x + halfWB - 4, rawPosB.x + normX * laneOffset)),
+          y: rawPosB.y + (cdy >= 0 ? -3.5 : 3.5),
+        };
+
+        const posA = Math.abs(laneOffset) > 0 ? attachA : getBusBorderPoint(rawPosA, rawPosB, halfWA, 4);
+        const posB = Math.abs(laneOffset) > 0 ? attachB : getBusBorderPoint(rawPosB, rawPosA, halfWB, 4);
+
+        const dx = posB.x - posA.x;
+        const dy = posB.y - posA.y;
+        const pixelLength = Math.hypot(dx, dy);
+        const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+        const textFlipped = angleDeg > 90 || angleDeg < -90;
+
+        map.set(line.id, {
+          pathData: `M ${posA.x} ${posA.y} L ${posB.x} ${posB.y}`,
+          reversePathData: `M ${posB.x} ${posB.y} L ${posA.x} ${posA.y}`,
+          anchorX: (posA.x + posB.x) / 2,
+          anchorY: (posA.y + posB.y) / 2,
+          badgeAngleDeg: angleDeg,
+          textFlipped,
+          pixelLength,
+        });
+      }
+    });
+
+    return map;
+  }, [lines, busPositions, viewStyle, busHalfWidths, multiLineOffsets]);
 
   return (
     <div className="space-y-3 max-w-7xl mx-auto py-1">
       {/* Toolbar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-2 border-b border-slate-200 gap-3">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between pb-2.5 border-b border-slate-200 gap-3">
         <div>
           <p className="text-xs text-slate-600 font-semibold">
-            {modelName} • {buses.length} Substations • {lines.length} Corridors
+            {modelName} • {buses.length} Substations • {lines.length} Branches
           </p>
         </div>
 
@@ -815,38 +1060,45 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             <button
               onClick={resetTrippedLines}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition shadow-2xs"
-              title="Reclose all tripped line breakers"
+              title="Reclose all tripped breakers"
             >
               <Power className="h-3.5 w-3.5" />
               <span>Reclose All ({trippedLines.length})</span>
             </button>
           )}
 
+          {/* Flow Animation & Value Toggles */}
           <button
-            onClick={handleResetLayout}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition shadow-2xs"
-            title="Recalculate automatic bus layout"
+            onClick={() => setAnimateFlow((v) => !v)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition shadow-2xs ${
+              animateFlow
+                ? 'border-blue-300 bg-blue-50 text-blue-800'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+            title="Toggle animated power-flow direction markers"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset Layout</span>
+            <Play className="h-3.5 w-3.5" />
+            <span>Flow</span>
+          </button>
+
+          <button
+            onClick={() => setShowFlowLabels((v) => !v)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition shadow-2xs ${
+              showFlowLabels
+                ? 'border-purple-300 bg-purple-50 text-[#500b50]'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+            title="Toggle MW power-flow value badges on branches"
+          >
+            <Tag className="h-3.5 w-3.5" />
+            <span>MW</span>
           </button>
 
           {/* Line Routing Style */}
           <div className="flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold shadow-2xs">
             <button
-              onClick={() => setViewStyle('direct')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition ${
-                viewStyle === 'direct'
-                  ? 'bg-[#500b50] text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Compass className="h-3.5 w-3.5" />
-              <span>Direct</span>
-            </button>
-            <button
               onClick={() => setViewStyle('orthogonal')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition ${
                 viewStyle === 'orthogonal'
                   ? 'bg-[#500b50] text-white shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -855,15 +1107,49 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
               <Layers className="h-3.5 w-3.5" />
               <span>Orthogonal</span>
             </button>
+            <button
+              onClick={() => setViewStyle('direct')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition ${
+                viewStyle === 'direct'
+                  ? 'bg-[#500b50] text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Compass className="h-3.5 w-3.5" />
+              <span>Direct</span>
+            </button>
           </div>
 
-          {/* Zoom & Fit */}
-          <div className="flex items-center rounded-xl border border-slate-200 bg-white px-3 py-1 shadow-2xs text-xs font-mono font-bold text-slate-700 gap-2">
-            <span>{Math.round(scale * 100)}%</span>
+          <button
+            onClick={handleResetLayout}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition shadow-2xs"
+            title="Recalculate automatic bus layout"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Reset</span>
+          </button>
+
+          {/* Explicit Zoom Controls: - | % | + | Fit */}
+          <div className="flex items-center rounded-xl border border-slate-200 bg-white p-0.5 shadow-2xs text-xs font-mono font-bold text-slate-700">
+            <button
+              onClick={() => zoomByFactor(0.85)}
+              className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600"
+              title="Zoom Out"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <span className="px-2 tabular-nums text-[11px]">{Math.round(scale * 100)}%</span>
+            <button
+              onClick={() => zoomByFactor(1.18)}
+              className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600"
+              title="Zoom In"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
             <button
               onClick={handleAutoFit}
-              className="p-1 hover:bg-slate-100 rounded text-slate-600 border-l border-slate-200 pl-2"
-              title="Auto-Fit Network"
+              className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 border-l border-slate-200 ml-0.5 pl-2"
+              title="Fit Network to View"
             >
               <Maximize2 className="h-3.5 w-3.5" />
             </button>
@@ -899,12 +1185,12 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         </div>
       </div>
 
-      {/* Main SVG Canvas */}
+      {/* Main SVG Schematic Canvas */}
       <div className="relative w-full">
         <div
           ref={containerRef}
           onMouseDown={handleCanvasMouseDown}
-          className={`h-[850px] w-full rounded-2xl border border-slate-300 bg-white relative overflow-hidden shadow-sm select-none ${
+          className={`h-[78vh] min-h-[620px] max-h-[860px] w-full rounded-2xl border border-slate-300 bg-white relative overflow-hidden shadow-xs select-none ${
             isPanning ? 'cursor-grabbing' : draggingBusId !== null ? 'cursor-move' : 'cursor-grab'
           }`}
         >
@@ -916,20 +1202,9 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
           <svg ref={svgRef} className="w-full h-full" style={{ width: '100%', height: '100%' }}>
             <defs>
-              <pattern id="sldDotGrid" width="40" height="40" patternUnits="userSpaceOnUse">
-                <circle cx="20" cy="20" r="0.85" fill="#cbd5e1" opacity="0.8" />
+              <pattern id="sldDotGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+                <circle cx="16" cy="16" r="0.8" fill="#cbd5e1" opacity="0.7" />
               </pattern>
-              <marker
-                id="loadArrow"
-                viewBox="0 0 10 10"
-                refX="5"
-                refY="5"
-                markerWidth="5"
-                markerHeight="5"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 0 L 10 5 L 0 10 z" fill="#000000" />
-              </marker>
             </defs>
 
             <rect
@@ -942,115 +1217,232 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             />
 
             <g transform={`translate(${pan.x}, ${pan.y}) scale(${scale})`}>
-              {/* Transmission Lines & Inline Breakers */}
+              {/* Transmission Lines, Transformers, Animated Flow Arrows & Inline Breakers */}
               {lines.map((line) => {
-                const rawPosA = busPositions[line.from_bus];
-                const rawPosB = busPositions[line.to_bus];
-                if (!rawPosA || !rawPosB) return null;
-
-                const canonicalFlip = line.from_bus > line.to_bus ? -1 : 1;
-                const laneOffset = (multiLineOffsets.get(line.id) || 0) * canonicalFlip;
-                const cdx = rawPosB.x - rawPosA.x;
-                const cdy = rawPosB.y - rawPosA.y;
-                const cLen = Math.hypot(cdx, cdy) || 1;
-                const normX = -cdy / cLen;
-                const normY = cdx / cLen;
-
-                const shiftedPosA = {
-                  x: rawPosA.x + normX * laneOffset,
-                  y: rawPosA.y + normY * laneOffset,
-                };
-                const shiftedPosB = {
-                  x: rawPosB.x + normX * laneOffset,
-                  y: rawPosB.y + normY * laneOffset,
-                };
-
-                const posA = getBusBorderPoint(shiftedPosA, shiftedPosB, 38, 5);
-                const posB = getBusBorderPoint(shiftedPosB, shiftedPosA, 38, 5);
+                const geom = branchGeometries.get(line.id);
+                if (!geom) return null;
 
                 const isTripped = trippedSet.has(line.id) || line.in_service === false;
+                const isHovered = hoveredLineId === line.id;
                 const loadingPercent = line.loading_percent ?? 0;
-                const isOverload = loadingPercent > 100;
-                const lineColor = isTripped ? '#dc2626' : isOverload ? '#ea580c' : '#000000';
+                const isOverload = !isTripped && loadingPercent > 100;
+                const isWarn = !isTripped && !isOverload && loadingPercent >= 85;
                 const flow = line.flow_mw ?? line.p_mw ?? 0;
+                const absFlow = Math.abs(flow);
 
-                const dx = posB.x - posA.x;
-                const dy = posB.y - posA.y;
-                const lineDist = Math.hypot(dx, dy);
-                const midX = (posA.x + posB.x) / 2;
-                const midY = (posA.y + posB.y) / 2;
+                const fromBus = busById.get(line.from_bus);
+                const nominalColor = line.is_transformer
+                  ? '#500b50'
+                  : voltageClassColor(fromBus?.vn_kv);
 
-                const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
-                const textFlipped = angleDeg > 90 || angleDeg < -90;
+                const lineColor = isTripped
+                  ? '#dc2626'
+                  : isOverload
+                  ? '#dc2626'
+                  : isWarn
+                  ? '#d97706'
+                  : isHovered
+                  ? '#1565c0'
+                  : nominalColor;
 
-                const pathData =
-                  viewStyle === 'orthogonal'
-                    ? `M ${posA.x} ${posA.y} L ${posA.x} ${midY} L ${posB.x} ${midY} L ${posB.x} ${posB.y}`
-                    : `M ${posA.x} ${posA.y} L ${posB.x} ${posB.y}`;
+                const flowArrowColor = isOverload
+                  ? '#dc2626'
+                  : isWarn
+                  ? '#d97706'
+                  : '#1d4ed8';
+
+                const activePath = flow >= 0 ? geom.pathData : geom.reversePathData;
+                // Faster arrow glide on heavier MW transfers, bounded cleanly between 1.8s and 6.5s
+                const animDuration = Math.max(1.8, Math.min(6.5, 5.8 - Math.min(absFlow, 600) / 160));
+                const showAnimatedFlow =
+                  animateFlow && !isTripped && absFlow > 0.5 && geom.pixelLength >= 40;
 
                 return (
                   <g
                     key={`line-${line.id}`}
-                    className="cursor-pointer group"
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoveredLineId(line.id)}
+                    onMouseLeave={() => setHoveredLineId(null)}
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleLine(line.id);
                     }}
                   >
-                    <path d={pathData} fill="none" stroke="transparent" strokeWidth="18" />
+                    {/* Invisible wide hit-target for effortless hovering and clicking */}
+                    <path d={geom.pathData} fill="none" stroke="transparent" strokeWidth="16" />
+
+                    {/* Subtle white halo underneath to keep line crossings readable */}
                     <path
-                      d={pathData}
+                      d={geom.pathData}
                       fill="none"
-                      stroke={lineColor}
-                      strokeWidth="2.75"
-                      strokeDasharray={isTripped ? '6 4' : undefined}
-                      strokeOpacity={isTripped ? 0.45 : 0.95}
-                      className="group-hover:stroke-[#500b50]"
+                      stroke="#ffffff"
+                      strokeWidth="5"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      pointerEvents="none"
                     />
 
-                    {lineDist >= 60 && (
-                      <g transform={`translate(${midX}, ${midY}) rotate(${angleDeg})`}>
-                        <rect
-                          x="-18"
-                          y="-7.5"
-                          width="36"
-                          height="15"
-                          rx="2"
-                          fill="#ffffff"
-                          stroke={lineColor}
-                          strokeWidth="1.5"
-                          className="transition group-hover:fill-purple-50"
-                        />
-                        <text
-                          x="0"
-                          y="2.5"
-                          textAnchor="middle"
-                          fontSize="8"
-                          fontFamily="monospace"
-                          fontWeight="900"
-                          fill={isTripped ? '#dc2626' : isOverload ? '#c2410c' : '#000000'}
-                          transform={textFlipped ? 'rotate(180)' : undefined}
-                        >
-                          {isTripped ? 'OPEN' : `${Math.abs(flow).toFixed(0)}M`}
-                        </text>
+                    {/* Primary branch conductor */}
+                    <path
+                      d={geom.pathData}
+                      fill="none"
+                      stroke={lineColor}
+                      strokeWidth={isHovered ? 3.2 : isOverload ? 2.8 : 2.1}
+                      strokeDasharray={isTripped ? '7 5' : undefined}
+                      strokeOpacity={isTripped ? 0.5 : 0.95}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+
+                    {/* Animated directional power-flow triangles */}
+                    {showAnimatedFlow && (
+                      <g pointerEvents="none">
+                        {[0, 0.5].map((phase) => (
+                          <polygon
+                            key={phase}
+                            points="-4.2,-3.2 4.8,0 -4.2,3.2"
+                            fill={flowArrowColor}
+                            opacity="0.92"
+                          >
+                            <animateMotion
+                              dur={`${animDuration.toFixed(2)}s`}
+                              begin={`${(-phase * animDuration).toFixed(2)}s`}
+                              repeatCount="indefinite"
+                              rotate="auto"
+                              path={activePath}
+                            />
+                          </polygon>
+                        ))}
                       </g>
                     )}
+
+                    {/* Midpoint IEEE Transformer / Circuit Breaker & MW Badge */}
+                    <g
+                      transform={`translate(${geom.anchorX}, ${geom.anchorY}) rotate(${geom.badgeAngleDeg})`}
+                    >
+                      {line.is_transformer ? (
+                        /* Standard IEEE overlapping dual-winding transformer symbol */
+                        <g>
+                          <circle
+                            cx="-5.5"
+                            cy="0"
+                            r="7.5"
+                            fill="#ffffff"
+                            stroke={isTripped ? '#dc2626' : '#500b50'}
+                            strokeWidth="2"
+                          />
+                          <circle
+                            cx="5.5"
+                            cy="0"
+                            r="7.5"
+                            fill="#ffffff"
+                            fillOpacity="0.85"
+                            stroke={isTripped ? '#dc2626' : '#0284c7'}
+                            strokeWidth="2"
+                          />
+                          {isTripped && (
+                            <line
+                              x1="-12"
+                              y1="-10"
+                              x2="12"
+                              y2="10"
+                              stroke="#dc2626"
+                              strokeWidth="2"
+                            />
+                          )}
+                        </g>
+                      ) : (
+                        /* Standard IEEE inline circuit breaker square (solid = closed, hollow = open) */
+                        <g>
+                          <rect
+                            x="-5.5"
+                            y="-5.5"
+                            width="11"
+                            height="11"
+                            rx="1.5"
+                            fill={isTripped ? '#ffffff' : lineColor}
+                            stroke={isTripped ? '#dc2626' : '#ffffff'}
+                            strokeWidth={isTripped ? '2' : '1.4'}
+                          />
+                          {!isTripped && (
+                            <rect
+                              x="-5.5"
+                              y="-5.5"
+                              width="11"
+                              height="11"
+                              rx="1.5"
+                              fill="none"
+                              stroke={lineColor}
+                              strokeWidth="1.2"
+                            />
+                          )}
+                        </g>
+                      )}
+
+                      {/* Explicit MW / OPEN telemetry pill positioned cleanly beside the breaker */}
+                      {showFlowLabels && geom.pixelLength >= 68 && (
+                        <g transform={geom.textFlipped ? 'translate(0, -14) rotate(180)' : 'translate(0, -14)'}>
+                          <rect
+                            x="-26"
+                            y="-7.5"
+                            width="52"
+                            height="14"
+                            rx="3"
+                            fill="#ffffff"
+                            fillOpacity="0.96"
+                            stroke={isTripped ? '#fca5a5' : isOverload ? '#fca5a5' : '#cbd5e1'}
+                            strokeWidth="1"
+                          />
+                          <text
+                            x="0"
+                            y="2.5"
+                            textAnchor="middle"
+                            fontSize="8.5"
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                            fontWeight="800"
+                            fill={
+                              isTripped
+                                ? '#dc2626'
+                                : isOverload
+                                ? '#dc2626'
+                                : isWarn
+                                ? '#b45309'
+                                : '#1d4f91'
+                            }
+                          >
+                            {isTripped ? 'OPEN' : `${absFlow.toFixed(0)} MW`}
+                          </text>
+                        </g>
+                      )}
+                    </g>
                   </g>
                 );
               })}
 
-              {/* Busbars with Generator / Load Attachments */}
+              {/* IEEE Busbars with Generator / Load Symbols & V∠θ Telemetry */}
               {buses.map((bus) => {
                 const pos = busPositions[bus.id];
                 if (!pos) return null;
 
+                const halfW = busHalfWidths[bus.id] ?? 40;
                 const isSelected = selectedBusId === bus.id;
                 const isDragging = draggingBusId === bus.id;
+                const isIsolated = bus.in_service === false || (bus.v_pu ?? 1.0) <= 0.01;
                 const vVal = bus.v_pu ?? 1.0;
-                const isUnder = vVal < 0.95;
-                const isOver = vVal > 1.05;
-                const busBarColor = isUnder ? '#dc2626' : isOver ? '#d97706' : '#000000';
+                const vaVal = bus.va_deg ?? 0.0;
+                const isUnder = !isIsolated && vVal < 0.95;
+                const isOver = !isIsolated && vVal > 1.05;
+
+                const busBarColor = isIsolated
+                  ? '#94a3b8'
+                  : isUnder
+                  ? '#dc2626'
+                  : isOver
+                  ? '#d97706'
+                  : isSelected
+                  ? '#500b50'
+                  : voltageClassColor(bus.vn_kv);
 
                 const isGen =
                   Boolean(bus.is_gen) ||
@@ -1069,16 +1461,17 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                 const genBorder = getBusBorderPoint(
                   pos,
                   { x: pos.x + genX, y: pos.y + genY },
-                  38,
-                  5
+                  halfW,
+                  4
                 );
                 const relGenBorderX = genBorder.x - pos.x;
                 const relGenBorderY = genBorder.y - pos.y;
 
-                const loadStartX = Math.cos(loadAngle) * 9;
-                const loadStartY = Math.sin(loadAngle) * 9;
-                const loadEndX = Math.cos(loadAngle) * 28;
-                const loadEndY = Math.sin(loadAngle) * 28;
+                const loadStartX = Math.cos(loadAngle) * 7;
+                const loadStartY = Math.sin(loadAngle) * 7;
+                const loadEndX = Math.cos(loadAngle) * 26;
+                const loadEndY = Math.sin(loadAngle) * 26;
+                const loadAngleDeg = (loadAngle * 180) / Math.PI;
 
                 return (
                   <g
@@ -1093,21 +1486,31 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                     }}
                     className="cursor-move group"
                   >
+                    {/* Wide transparent hit target for smooth grabbing/clicking */}
+                    <rect
+                      x={-halfW - 6}
+                      y="-14"
+                      width={(halfW + 6) * 2}
+                      height="28"
+                      fill="transparent"
+                    />
+
                     {isSelected && (
                       <rect
-                        x="-46"
-                        y="-20"
-                        width="92"
-                        height="40"
+                        x={-halfW - 8}
+                        y="-22"
+                        width={(halfW + 8) * 2}
+                        height="44"
                         rx="6"
                         fill="#500b50"
-                        fillOpacity="0.12"
+                        fillOpacity="0.10"
                         stroke="#500b50"
-                        strokeWidth="2"
+                        strokeWidth="1.8"
                         strokeDasharray="4 2"
                       />
                     )}
 
+                    {/* IEEE Synchronous Generator Symbol */}
                     {isGen && (
                       <g>
                         <line
@@ -1115,37 +1518,38 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                           y1={relGenBorderY}
                           x2={genX}
                           y2={genY}
-                          stroke="#000000"
-                          strokeWidth="2"
+                          stroke="#1e293b"
+                          strokeWidth="1.7"
                         />
                         <circle
                           cx={genX}
                           cy={genY}
-                          r="11"
+                          r="11.5"
                           fill="#ffffff"
-                          stroke="#000000"
-                          strokeWidth="2"
+                          stroke="#1e293b"
+                          strokeWidth="1.8"
                         />
                         <path
-                          d={`M ${genX - 5} ${genY} Q ${genX - 2.5} ${genY - 4.5} ${genX} ${genY} T ${genX + 5} ${genY}`}
+                          d={`M ${genX - 5.5} ${genY} Q ${genX - 2.75} ${genY - 5} ${genX} ${genY} T ${genX + 5.5} ${genY}`}
                           fill="none"
-                          stroke="#000000"
-                          strokeWidth="2"
+                          stroke="#1e293b"
+                          strokeWidth="1.7"
                         />
                         <text
                           x={genX}
-                          y={genY - 14}
+                          y={genY - 15}
                           textAnchor="middle"
-                          fontSize="9"
-                          fill="#000000"
-                          fontFamily="monospace"
-                          fontWeight="900"
+                          fontSize="8.5"
+                          fill="#0f766e"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                          fontWeight="800"
                         >
                           {Math.abs(bus.p_mw ?? 0).toFixed(0)} MW
                         </text>
                       </g>
                     )}
 
+                    {/* IEEE Bulk Load Symbol */}
                     {hasLoad && !isGen && (
                       <g>
                         <line
@@ -1153,67 +1557,165 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                           y1={loadStartY}
                           x2={loadEndX}
                           y2={loadEndY}
-                          stroke="#000000"
-                          strokeWidth="2"
-                          markerEnd="url(#loadArrow)"
+                          stroke="#334155"
+                          strokeWidth="1.7"
                         />
+                        <g transform={`translate(${loadEndX}, ${loadEndY}) rotate(${loadAngleDeg})`}>
+                          <polygon points="0,-4 8,0 0,4" fill="#334155" />
+                        </g>
                         <text
-                          x={loadEndX + Math.cos(loadAngle) * 11}
-                          y={loadEndY + Math.sin(loadAngle) * 11 + 3}
+                          x={loadEndX + Math.cos(loadAngle) * 14}
+                          y={loadEndY + Math.sin(loadAngle) * 14 + 3}
                           textAnchor="middle"
-                          fontSize="8.5"
-                          fontFamily="monospace"
-                          fontWeight="900"
-                          fill="#1e293b"
+                          fontSize="8"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                          fontWeight="800"
+                          fill="#475569"
                         >
-                          {(bus.p_mw ?? 0).toFixed(0)} MW
+                          {Math.max(0, bus.p_mw ?? 0).toFixed(0)} MW
                         </text>
                       </g>
                     )}
 
+                    {/* Crisp IEEE Horizontal Busbar */}
                     <rect
-                      x="-38"
-                      y="-4.5"
-                      width="76"
-                      height="9"
-                      rx="2"
+                      x={-halfW}
+                      y="-3.5"
+                      width={halfW * 2}
+                      height="7"
+                      rx="1.5"
                       fill={busBarColor}
-                      stroke="#000000"
-                      strokeWidth="1.4"
-                      className={`transition-shadow ${
-                        isDragging ? 'filter drop-shadow-lg' : 'group-hover:filter drop-shadow-md'
-                      }`}
+                      stroke="#ffffff"
+                      strokeWidth="0.9"
+                      className={isDragging ? 'filter drop-shadow-md' : 'group-hover:filter drop-shadow-xs'}
                     />
 
+                    {/* Bus Substation Name */}
                     <text
                       x="0"
-                      y="-10"
+                      y="-9"
                       textAnchor="middle"
                       fontSize="10"
-                      fontFamily="sans-serif"
-                      fontWeight="900"
-                      fill="#000000"
-                      letterSpacing="0.2px"
+                      fontFamily="system-ui, -apple-system, sans-serif"
+                      fontWeight="800"
+                      fill={isSelected ? '#500b50' : '#0f172a'}
                     >
                       {bus.name}
                     </text>
 
+                    {/* Live V∠θ Telemetry */}
                     <text
                       x="0"
-                      y="18"
+                      y="16"
                       textAnchor="middle"
-                      fontSize="9"
-                      fontFamily="monospace"
-                      fontWeight="900"
-                      fill={isUnder ? '#dc2626' : isOver ? '#d97706' : '#15803d'}
+                      fontSize="8.5"
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                      fontWeight="800"
+                      fill={
+                        isIsolated
+                          ? '#94a3b8'
+                          : isUnder
+                          ? '#dc2626'
+                          : isOver
+                          ? '#b45309'
+                          : '#1d4f91'
+                      }
                     >
-                      {vVal.toFixed(3)} pu
+                      {isIsolated ? 'ISOLATED' : `${vVal.toFixed(3)}∠${vaVal.toFixed(1)}°`}
                     </text>
                   </g>
                 );
               })}
             </g>
           </svg>
+
+          {/* Compact Branch Hover Telemetry HUD (Bottom-Left) */}
+          {hoveredLine && (
+            <div className="absolute bottom-3 left-3 z-20 rounded-xl border border-slate-300 bg-white/95 backdrop-blur-md shadow-lg px-3.5 py-2.5 text-[11px] font-sans pointer-events-none max-w-xs">
+              <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-1.5 mb-1.5">
+                <span className="font-black text-slate-900 truncate">{hoveredLine.name}</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 ${
+                    trippedSet.has(hoveredLine.id) || hoveredLine.in_service === false
+                      ? 'bg-rose-100 text-rose-700'
+                      : (hoveredLine.loading_percent ?? 0) > 100
+                      ? 'bg-rose-100 text-rose-700'
+                      : 'bg-emerald-100 text-emerald-700'
+                  }`}
+                >
+                  {trippedSet.has(hoveredLine.id) || hoveredLine.in_service === false
+                    ? 'OPEN'
+                    : hoveredLine.is_transformer
+                    ? 'TX CLOSED'
+                    : 'CLOSED'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[10px]">
+                <span className="text-slate-500">Flow:</span>
+                <span className="font-bold text-slate-900 text-right">
+                  {trippedSet.has(hoveredLine.id)
+                    ? '0.0 MW'
+                    : `${(hoveredLine.flow_mw ?? hoveredLine.p_mw ?? 0).toFixed(1)} MW`}
+                </span>
+                <span className="text-slate-500">Loading:</span>
+                <span className="font-bold text-slate-900 text-right">
+                  {trippedSet.has(hoveredLine.id)
+                    ? '0.0%'
+                    : `${(hoveredLine.loading_percent ?? 0).toFixed(1)}%`}
+                </span>
+                <span className="text-slate-500">Losses:</span>
+                <span className="font-bold text-slate-900 text-right">
+                  {(hoveredLine.losses_mw ?? 0).toFixed(2)} MW
+                </span>
+                {hoveredLine.is_transformer ? (
+                  <>
+                    <span className="text-slate-500">Rating:</span>
+                    <span className="font-bold text-slate-900 text-right">
+                      {hoveredLine.sn_mva ?? 300} MVA ({hoveredLine.vn_hv_kv}/{hoveredLine.vn_lv_kv} kV)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-slate-500">Length:</span>
+                    <span className="font-bold text-slate-900 text-right">
+                      {hoveredLine.length_km ?? 1} km
+                    </span>
+                  </>
+                )}
+              </div>
+              <p className="text-[10px] text-slate-400 mt-1.5 pt-1 border-t border-slate-100">
+                Click branch to {trippedSet.has(hoveredLine.id) ? 'reclose' : 'trip'} circuit breaker
+              </p>
+            </div>
+          )}
+
+          {/* Compact Schematic Legend (Bottom-Right) */}
+          <div className="absolute bottom-3 right-3 z-10 rounded-xl border border-slate-200 bg-white/92 backdrop-blur-xs shadow-xs px-3 py-2 text-[10px] text-slate-600 pointer-events-none flex flex-wrap items-center gap-x-3.5 gap-y-1 max-w-xl">
+            <span className="flex items-center gap-1.5 font-semibold">
+              <span className="h-1.5 w-4 rounded-xs bg-[#1e293b]" />
+              <span>Normal Bus (0.95–1.05 pu)</span>
+            </span>
+            <span className="flex items-center gap-1.5 font-semibold">
+              <span className="h-1.5 w-4 rounded-xs bg-amber-500" />
+              <span>Over V / Warn ≥85%</span>
+            </span>
+            <span className="flex items-center gap-1.5 font-semibold">
+              <span className="h-1.5 w-4 rounded-xs bg-rose-600" />
+              <span>Under V / Overload &gt;100%</span>
+            </span>
+            <span className="flex items-center gap-1.5 font-semibold">
+              <span className="h-2.5 w-2.5 rounded-[2px] bg-[#1e293b]" />
+              <span>Closed CB</span>
+            </span>
+            <span className="flex items-center gap-1.5 font-semibold">
+              <span className="h-2.5 w-2.5 rounded-[2px] border-2 border-rose-600 bg-white" />
+              <span>Open CB</span>
+            </span>
+            <span className="flex items-center gap-1.5 font-semibold">
+              <span className="text-blue-700 font-black">▶</span>
+              <span>Real Power Flow (MW)</span>
+            </span>
+          </div>
 
           {/* Live Bus Telemetry Inspector */}
           {selectedBus && (
@@ -1312,13 +1814,13 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
               <div className="mt-3">
                 <span className="text-[10px] uppercase font-black text-slate-500 block tracking-wider mb-1.5">
-                  Connected Branch Corridors
+                  Connected Branches
                 </span>
                 <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
                   {lines
                     .filter((l) => l.from_bus === selectedBus.id || l.to_bus === selectedBus.id)
                     .map((l) => {
-                      const isTripped = trippedSet.has(l.id);
+                      const isTripped = trippedSet.has(l.id) || l.in_service === false;
                       return (
                         <div
                           key={l.id}
@@ -1329,8 +1831,8 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                               {l.name}
                             </span>
                             <span className="font-mono text-slate-500 text-[9px] font-semibold">
-                              {(l.flow_mw ?? l.p_mw ?? 0).toFixed(1)} MW •{' '}
-                              {(l.loading_percent ?? 0).toFixed(0)}% load
+                              {isTripped ? '0.0' : (l.flow_mw ?? l.p_mw ?? 0).toFixed(1)} MW •{' '}
+                              {isTripped ? '0' : (l.loading_percent ?? 0).toFixed(0)}% load
                             </span>
                           </div>
                           <button
@@ -1341,7 +1843,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                                 : 'bg-rose-600 text-white hover:bg-rose-700'
                             }`}
                           >
-                            {isTripped ? 'Reclose' : 'Trip Breaker'}
+                            {isTripped ? 'Reclose' : 'Trip CB'}
                           </button>
                         </div>
                       );

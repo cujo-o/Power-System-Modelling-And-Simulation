@@ -13,6 +13,7 @@ export interface BusData {
   zone?: string;
   is_gen?: boolean;
   is_load?: boolean;
+  in_service?: boolean;
 }
 
 export interface LineData {
@@ -29,6 +30,11 @@ export interface LineData {
   losses_mw?: number;
   loading_percent: number;
   in_service?: boolean;
+  is_transformer?: boolean;
+  sn_mva?: number;
+  vn_hv_kv?: number;
+  vn_lv_kv?: number;
+  vk_percent?: number;
 }
 
 export interface GridModelMeta {

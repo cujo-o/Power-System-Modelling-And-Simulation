@@ -1,6 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import Image from 'next/image';
 import { usePathname, useRouter } from 'next/navigation';
 import { Lock, UserPlus, CheckCircle2, AlertCircle } from 'lucide-react';
 import { Sidebar } from './Sidebar';
@@ -38,6 +39,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const [user, setUser] = useState<PlatformUser | null>(null);
   const [authInitialized, setAuthInitialized] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [logoError, setLogoError] = useState(false);
 
   // Sign-in / Access Request form state
   const [mode, setMode] = useState<'login' | 'request'>('login');
@@ -179,14 +182,17 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         <header className="bg-white border-b border-slate-200">
           <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <img
-                src="/ml4ps-logo.png"
-                alt="ML4PS Logo"
-                className="h-9 w-9 object-contain rounded-lg border border-slate-200 p-0.5 bg-white"
-                onError={(e) => {
-                  e.currentTarget.style.display = 'none';
-                }}
-              />
+              {!logoError && (
+                <Image
+                  src="/ml4ps-logo.png"
+                  alt="ML4PS Logo"
+                  width={36}
+                  height={36}
+                  unoptimized
+                  className="h-9 w-9 object-contain rounded-lg border border-slate-200 p-0.5 bg-white"
+                  onError={() => setLogoError(true)}
+                />
+              )}
               <div>
                 <span className="font-black text-base text-slate-900 tracking-tight block leading-none">
                   National Power System Modelling and Simulation Platform (Nigeria)
@@ -448,10 +454,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   return (
     <AuthContext.Provider value={{ user, isAdmin, logout: handleLogout }}>
       <div className="flex h-screen w-full overflow-hidden bg-slate-50">
-        <Sidebar user={user} isAdmin={isAdmin} />
+        <Sidebar
+          user={user}
+          isAdmin={isAdmin}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+        />
 
         <div className="flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden">
-          <Header onLogout={handleLogout} />
+          <Header
+            onLogout={handleLogout}
+            onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          />
 
           <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
             {isRestrictedAdminRoute ? (

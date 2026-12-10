@@ -7,6 +7,7 @@ backend/__pycache__/
 *.pyo
 *.pyd
 .env
+.pytest_cache/
 
 # Node & Next.js
 node_modules/

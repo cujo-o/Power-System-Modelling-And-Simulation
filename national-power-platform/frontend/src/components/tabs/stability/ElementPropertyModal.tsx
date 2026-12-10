@@ -69,8 +69,12 @@ const ElementPropertyForm: React.FC<ElementPropertyFormProps> = ({
   const baseGenP =
     target.kind === 'generator' ? Math.max(25, Math.abs(target.bus.p_mw || 150)) : 150;
   const derivedLineRating =
-    target.kind === 'line' && target.line.max_i_ka
-      ? Math.round(target.line.max_i_ka * Math.sqrt(3) * 330)
+    target.kind === 'line'
+      ? target.line.is_transformer && target.line.sn_mva
+        ? Math.round(target.line.sn_mva)
+        : target.line.max_i_ka
+        ? Math.round(target.line.max_i_ka * Math.sqrt(3) * 330)
+        : 550
       : 550;
 
   const [editName, setEditName] = useState(
@@ -298,7 +302,9 @@ const ElementPropertyForm: React.FC<ElementPropertyFormProps> = ({
           {target.kind === 'line' && (
             <div className="space-y-3">
               <div>
-                <label className="block font-bold text-slate-700 mb-1">Corridor Name</label>
+                <label className="block font-bold text-slate-700 mb-1">
+                  {target.line.is_transformer ? 'Transformer Name' : 'Corridor Name'}
+                </label>
                 <input
                   type="text"
                   value={editName}
@@ -306,50 +312,82 @@ const ElementPropertyForm: React.FC<ElementPropertyFormProps> = ({
                   className="w-full border border-slate-300 rounded-lg px-3 py-1.5"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Line Length (km)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={editLineLength}
-                    onChange={(e) => setEditLineLength(Number(e.target.value))}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
-                  />
+              {target.line.is_transformer ? (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">
+                      Transformer Rating (MVA)
+                    </label>
+                    <input
+                      type="number"
+                      min="10"
+                      value={editLineRatingMw}
+                      onChange={(e) => setEditLineRatingMw(Number(e.target.value))}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Voltage Ratio</label>
+                    <div className="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-1.5 font-mono text-slate-600">
+                      {target.line.vn_hv_kv ?? 330} / {target.line.vn_lv_kv ?? 132} kV (vk=
+                      {target.line.vk_percent ?? 10}%)
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Thermal Rating (MW)</label>
-                  <input
-                    type="number"
-                    min="20"
-                    value={editLineRatingMw}
-                    onChange={(e) => setEditLineRatingMw(Number(e.target.value))}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Series Resistance R (Ω/km)</label>
-                  <input
-                    type="number"
-                    step="0.005"
-                    value={editLineR}
-                    onChange={(e) => setEditLineR(Number(e.target.value))}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Series Reactance X (Ω/km)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={editLineX}
-                    onChange={(e) => setEditLineX(Number(e.target.value))}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
-                  />
-                </div>
-              </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Line Length (km)</label>
+                      <input
+                        type="number"
+                        min="1"
+                        value={editLineLength}
+                        onChange={(e) => setEditLineLength(Number(e.target.value))}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Thermal Rating (MW)
+                      </label>
+                      <input
+                        type="number"
+                        min="20"
+                        value={editLineRatingMw}
+                        onChange={(e) => setEditLineRatingMw(Number(e.target.value))}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Series Resistance R (Ω/km)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.005"
+                        value={editLineR}
+                        onChange={(e) => setEditLineR(Number(e.target.value))}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">
+                        Series Reactance X (Ω/km)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={editLineX}
+                        onChange={(e) => setEditLineX(Number(e.target.value))}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-1.5 font-mono"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
 

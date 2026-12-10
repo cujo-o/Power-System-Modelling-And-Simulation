@@ -63,6 +63,23 @@ def _compute_electrical_distances(net: pp.pandapowerNet, fault_bus_id: int) -> D
             else:
                 graph.add_edge(u, v, weight=x_pu)
 
+    if hasattr(net, "trafo") and len(net.trafo) > 0:
+        for _, row in net.trafo.iterrows():
+            if not bool(row.get("in_service", True)):
+                continue
+            u = int(row["hv_bus"])
+            v = int(row["lv_bus"])
+            sn_mva = max(10.0, clean_float(row.get("sn_mva"), 300.0))
+            vk_pct = max(0.5, clean_float(row.get("vk_percent"), 10.0))
+            # Convert transformer leakage reactance to 100 MVA system base
+            x_pu = max(0.005, (vk_pct / 100.0) * (100.0 / sn_mva))
+
+            if graph.has_edge(u, v):
+                existing = graph[u][v]["weight"]
+                graph[u][v]["weight"] = (existing * x_pu) / (existing + x_pu)
+            else:
+                graph.add_edge(u, v, weight=x_pu)
+
     if fault_bus_id not in graph:
         return {}
 
@@ -79,6 +96,7 @@ def simulate_multi_machine(
     fault_start_s: float = 1.0,
     sim_duration_s: float = 4.0,
     calc_cct: bool = True,
+    inertia_overrides: Optional[Dict[str, float]] = None,
 ) -> dict:
     """
     Integrates the classical multi-machine swing equation for every generating unit
@@ -103,6 +121,7 @@ def simulate_multi_machine(
         }
 
     # Discover slack and synchronous machines from active network
+    h_overrides = inertia_overrides or {}
     discovered: List[dict] = []
     has_ext_res = hasattr(net, "res_ext_grid") and len(net.res_ext_grid) > 0
 
@@ -113,6 +132,8 @@ def simulate_multi_machine(
             p_res = abs(clean_float(net.res_ext_grid.at[idx, "p_mw"], 500.0)) if (has_ext_res and idx in net.res_ext_grid.index) else 500.0
             p_max = clean_float(net.ext_grid.at[idx, "max_p_mw"] if "max_p_mw" in net.ext_grid else None, max(p_res * 1.3, 700.0))
             h_val, d_val = _lookup_machine_params(b_name, is_slack=True)
+            if str(b_id) in h_overrides:
+                h_val = max(0.5, min(20.0, clean_float(h_overrides[str(b_id)], h_val)))
             discovered.append({
                 "id": len(discovered),
                 "name": f"{b_name} (Slack)",
@@ -134,6 +155,8 @@ def simulate_multi_machine(
             p_val = clean_float(net.gen.at[idx, "p_mw"] if "p_mw" in net.gen else 150.0, 150.0)
             p_max = clean_float(net.gen.at[idx, "max_p_mw"] if "max_p_mw" in net.gen else None, max(p_val * 1.25, 200.0))
             h_val, d_val = _lookup_machine_params(g_name, is_slack=False)
+            if str(b_id) in h_overrides:
+                h_val = max(0.5, min(20.0, clean_float(h_overrides[str(b_id)], h_val)))
             discovered.append({
                 "id": len(discovered),
                 "name": g_name,

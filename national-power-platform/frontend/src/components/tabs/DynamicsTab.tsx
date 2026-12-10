@@ -24,16 +24,20 @@ export interface DynamicsTabProps {
   onRunSimulation: (params: {
     disturbance_mw: number;
     inertia_constant_H: number;
+    damping_coefficient_D: number;
     enable_governor: boolean;
     droop_R: number;
     enable_pss: boolean;
     pss_gain_K: number;
     enable_ufls: boolean;
+    sim_duration_s: number;
   }) => void;
   buses: BusData[];
+  inertiaOverrideCount?: number;
   onRunMultiMachine?: (params: {
     fault_bus_id: number;
     fault_duration_ms: number;
+    sim_duration_s: number;
   }) => Promise<MultiMachineResult>;
 }
 
@@ -81,6 +85,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
   dynError = null,
   onRunSimulation,
   buses = [],
+  inertiaOverrideCount = 0,
   onRunMultiMachine,
 }) => {
   const [subView, setSubView] = useState<'lumped' | 'multimachine'>('lumped');
@@ -88,6 +93,8 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
   // Lumped COI frequency parameters
   const [disturbanceMw, setDisturbanceMw] = useState<number>(650.0);
   const [inertiaH, setInertiaH] = useState<number>(4.5);
+  const [dampingD, setDampingD] = useState<number>(1.8);
+  const [simDurationS, setSimDurationS] = useState<number>(12.0);
   const [droopR, setDroopR] = useState<number>(0.05);
   const [pssGain, setPssGain] = useState<number>(25.0);
   const [enableGov, setEnableGov] = useState<boolean>(true);
@@ -101,6 +108,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
       ? selectedFaultBus
       : buses[0]?.id ?? 1;
   const [breakerDuration, setBreakerDuration] = useState<number>(80.0);
+  const [mmDurationS, setMmDurationS] = useState<number>(4.0);
   const [mmLoading, setMmLoading] = useState<boolean>(false);
   const [mmError, setMmError] = useState<string | null>(null);
   const [mmResult, setMmResult] = useState<MultiMachineResult | null>(null);
@@ -118,11 +126,13 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
     onRunSimulation({
       disturbance_mw: disturbanceMw,
       inertia_constant_H: inertiaH,
+      damping_coefficient_D: dampingD,
       enable_governor: enableGov,
       droop_R: droopR,
       enable_pss: enablePss,
       pss_gain_K: pssGain,
       enable_ufls: enableUfls,
+      sim_duration_s: simDurationS,
     });
   };
 
@@ -134,6 +144,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
       const res = await onRunMultiMachine({
         fault_bus_id: faultBus,
         fault_duration_ms: breakerDuration,
+        sim_duration_s: mmDurationS,
       });
       setMmResult(res);
     } catch (err) {
@@ -147,20 +158,44 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
   const protectedSeries = useMemo(() => dynResult?.f_protected ?? [], [dynResult]);
   const uflsEvents = dynResult?.ufls_events ?? [];
 
+  const freqMaxT = useMemo(() => {
+    if (dynResult && dynResult.time.length > 0) {
+      return Math.max(2.0, dynResult.time[dynResult.time.length - 1]);
+    }
+    return Math.max(2.0, simDurationS);
+  }, [dynResult, simDurationS]);
+
+  const mmMaxT = useMemo(() => {
+    if (mmResult && mmResult.time && mmResult.time.length > 0) {
+      return Math.max(1.5, mmResult.time[mmResult.time.length - 1]);
+    }
+    return Math.max(1.5, mmDurationS);
+  }, [mmResult, mmDurationS]);
+
+  const freqTicks = useMemo(() => {
+    const count = 6;
+    return Array.from({ length: count + 1 }, (_, i) => Number(((freqMaxT / count) * i).toFixed(1)));
+  }, [freqMaxT]);
+
+  const mmTicks = useMemo(() => {
+    const count = 4;
+    return Array.from({ length: count + 1 }, (_, i) => Number(((mmMaxT / count) * i).toFixed(1)));
+  }, [mmMaxT]);
+
   // Memoize SVG polyline path strings so cursor crosshair moves stay O(1)
   const unmitigatedPath = useMemo(() => {
     if (!dynResult || unmitigatedSeries.length === 0) return '';
     return dynResult.time
-      .map((t, i) => `${i === 0 ? 'M' : 'L'} ${mapX(t, 12.0)} ${mapFreqY(unmitigatedSeries[i] ?? 50.0)}`)
+      .map((t, i) => `${i === 0 ? 'M' : 'L'} ${mapX(t, freqMaxT)} ${mapFreqY(unmitigatedSeries[i] ?? 50.0)}`)
       .join(' ');
-  }, [dynResult, unmitigatedSeries]);
+  }, [dynResult, unmitigatedSeries, freqMaxT]);
 
   const protectedPath = useMemo(() => {
     if (!dynResult || protectedSeries.length === 0) return '';
     return dynResult.time
-      .map((t, i) => `${i === 0 ? 'M' : 'L'} ${mapX(t, 12.0)} ${mapFreqY(protectedSeries[i] ?? 50.0)}`)
+      .map((t, i) => `${i === 0 ? 'M' : 'L'} ${mapX(t, freqMaxT)} ${mapFreqY(protectedSeries[i] ?? 50.0)}`)
       .join(' ');
-  }, [dynResult, protectedSeries]);
+  }, [dynResult, protectedSeries, freqMaxT]);
 
   const mmPaths = useMemo(() => {
     if (!mmResult || !mmResult.time || mmResult.time.length === 0) return [];
@@ -169,10 +204,10 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
       name: gen.name,
       color: MACHINE_COLORS[idx % MACHINE_COLORS.length],
       d: mmResult.time
-        .map((t, i) => `${i === 0 ? 'M' : 'L'} ${mapX(t, 4.0)} ${mapAngleY(gen.angles[i] ?? 0)}`)
+        .map((t, i) => `${i === 0 ? 'M' : 'L'} ${mapX(t, mmMaxT)} ${mapAngleY(gen.angles[i] ?? 0)}`)
         .join(' '),
     }));
-  }, [mmResult]);
+  }, [mmResult, mmMaxT]);
 
   const freqHoverData = useMemo(() => {
     if (hoveredFreqTime === null || !dynResult || dynResult.time.length === 0) return null;
@@ -193,11 +228,11 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
       time,
       fProt,
       fUnmit,
-      x: mapX(time, 12.0),
+      x: mapX(time, freqMaxT),
       yProt: mapFreqY(fProt),
       yUnmit: mapFreqY(fUnmit),
     };
-  }, [hoveredFreqTime, dynResult, protectedSeries, unmitigatedSeries]);
+  }, [hoveredFreqTime, dynResult, protectedSeries, unmitigatedSeries, freqMaxT]);
 
   const mmHoverData = useMemo(() => {
     if (hoveredMmTime === null || !mmResult || !mmResult.time || mmResult.time.length === 0) return null;
@@ -221,10 +256,10 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
 
     return {
       time,
-      x: mapX(time, 4.0),
+      x: mapX(time, mmMaxT),
       machineAngles,
     };
-  }, [hoveredMmTime, mmResult]);
+  }, [hoveredMmTime, mmResult, mmMaxT]);
 
   const exportAsPNG = (svgTargetRef: React.RefObject<SVGSVGElement | null>, filename: string) => {
     if (!svgTargetRef.current) return;
@@ -362,7 +397,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
                 <label className="text-[11px] font-bold uppercase text-slate-500 mb-1 flex items-center">
                   <span>Generation Loss (ΔP)</span>
@@ -391,10 +426,54 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                   <input
                     type="number"
                     step="0.5"
-                    min="1.5"
-                    max="8.0"
+                    min="1.0"
+                    max="15.0"
                     value={inertiaH}
                     onChange={(e) => setInertiaH(parseFloat(e.target.value) || 4.5)}
+                    className="w-full font-mono font-bold text-slate-900 bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-sm focus:border-[#500b50] focus:outline-none"
+                  />
+                  <span className="text-xs text-slate-500 font-mono font-bold">s</span>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <label className="text-[11px] font-bold uppercase text-slate-500 mb-1 flex items-center">
+                  <span>Load Damping (D)</span>
+                  <TooltipBadge content="Frequency-sensitive load damping coefficient (%/1% Δf). Higher D naturally cushions frequency decline." />
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    step="0.2"
+                    min="0.0"
+                    max="10.0"
+                    value={dampingD}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setDampingD(Number.isFinite(val) ? Math.max(0, Math.min(10, val)) : 1.8);
+                    }}
+                    className="w-full font-mono font-bold text-slate-900 bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-sm focus:border-[#500b50] focus:outline-none"
+                  />
+                  <span className="text-xs text-slate-500 font-mono font-bold">pu</span>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <label className="text-[11px] font-bold uppercase text-slate-500 mb-1 flex items-center">
+                  <span>Duration Window</span>
+                  <TooltipBadge content="Total time-domain integration horizon in seconds (2 s – 30 s)." />
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    step="2"
+                    min="2"
+                    max="30"
+                    value={simDurationS}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setSimDurationS(Number.isFinite(val) ? Math.max(2, Math.min(30, val)) : 12);
+                    }}
                     className="w-full font-mono font-bold text-slate-900 bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-sm focus:border-[#500b50] focus:outline-none"
                   />
                   <span className="text-xs text-slate-500 font-mono font-bold">s</span>
@@ -409,8 +488,8 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                 <input
                   type="number"
                   step="0.01"
-                  min="0.02"
-                  max="0.10"
+                  min="0.01"
+                  max="0.20"
                   value={droopR}
                   onChange={(e) => setDroopR(parseFloat(e.target.value) || 0.05)}
                   className="w-full font-mono font-bold text-slate-900 bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-sm focus:border-[#500b50] focus:outline-none"
@@ -426,7 +505,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                   type="number"
                   step="5"
                   min="0"
-                  max="50"
+                  max="100"
                   value={pssGain}
                   onChange={(e) => setPssGain(parseFloat(e.target.value) || 0)}
                   className="w-full font-mono font-bold text-slate-900 bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-sm focus:border-[#500b50] focus:outline-none"
@@ -578,8 +657,8 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                       const rect = e.currentTarget.getBoundingClientRect();
                       const mouseX = ((e.clientX - rect.left) / rect.width) * SVG_WIDTH;
                       if (mouseX >= PAD_LEFT && mouseX <= SVG_WIDTH - PAD_RIGHT) {
-                        const t = ((mouseX - PAD_LEFT) / (SVG_WIDTH - PAD_LEFT - PAD_RIGHT)) * 12.0;
-                        setHoveredFreqTime(Math.max(0, Math.min(12.0, t)));
+                        const t = ((mouseX - PAD_LEFT) / (SVG_WIDTH - PAD_LEFT - PAD_RIGHT)) * freqMaxT;
+                        setHoveredFreqTime(Math.max(0, Math.min(freqMaxT, t)));
                       }
                     }}
                     onMouseLeave={() => setHoveredFreqTime(null)}
@@ -626,8 +705,8 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                       );
                     })}
 
-                    {[0, 2, 4, 6, 8, 10, 12].map((tVal) => {
-                      const x = mapX(tVal, 12.0);
+                    {freqTicks.map((tVal) => {
+                      const x = mapX(tVal, freqMaxT);
                       return (
                         <g key={tVal}>
                           <line
@@ -666,7 +745,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                     )}
 
                     {uflsEvents.map((ev, idx) => {
-                      const cx = mapX(ev.timestamp, 12.0);
+                      const cx = mapX(ev.timestamp, freqMaxT);
                       const cy = mapFreqY(ev.threshold_hz);
                       return (
                         <g key={idx}>
@@ -800,7 +879,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
           )}
 
           <div className="p-5 rounded-2xl border border-slate-200 bg-white shadow-xs space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
               <div>
                 <label className="text-xs font-bold uppercase text-slate-600 mb-1.5 flex items-center">
                   <span>1. Fault Location (Bus)</span>
@@ -844,6 +923,33 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                   <span>150 ms (Limit)</span>
                   <span>300 ms</span>
                 </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold uppercase text-slate-600 mb-1.5 flex items-center">
+                  <span>3. Swing Horizon</span>
+                  <TooltipBadge content="Total post-fault rotor angle integration window in seconds." />
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min="2"
+                    max="15"
+                    step="1"
+                    value={mmDurationS}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setMmDurationS(Number.isFinite(val) ? Math.max(2, Math.min(15, val)) : 4);
+                    }}
+                    className="w-full font-mono font-bold text-slate-900 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:border-[#500b50] focus:outline-none"
+                  />
+                  <span className="text-xs text-slate-500 font-mono font-bold">s</span>
+                </div>
+                {inertiaOverrideCount > 0 && (
+                  <span className="text-[10px] text-[#500b50] font-semibold mt-1 block">
+                    Applying {inertiaOverrideCount} custom H override{inertiaOverrideCount > 1 ? 's' : ''} from Deck
+                  </span>
+                )}
               </div>
 
               <div className="flex items-end">
@@ -948,8 +1054,8 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                       const rect = e.currentTarget.getBoundingClientRect();
                       const mouseX = ((e.clientX - rect.left) / rect.width) * SVG_WIDTH;
                       if (mouseX >= PAD_LEFT && mouseX <= SVG_WIDTH - PAD_RIGHT) {
-                        const t = ((mouseX - PAD_LEFT) / (SVG_WIDTH - PAD_LEFT - PAD_RIGHT)) * 4.0;
-                        setHoveredMmTime(Math.max(0, Math.min(4.0, t)));
+                        const t = ((mouseX - PAD_LEFT) / (SVG_WIDTH - PAD_LEFT - PAD_RIGHT)) * mmMaxT;
+                        setHoveredMmTime(Math.max(0, Math.min(mmMaxT, t)));
                       }
                     }}
                     onMouseLeave={() => setHoveredMmTime(null)}
@@ -986,8 +1092,8 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                       );
                     })}
 
-                    {[0, 1.0, 2.0, 3.0, 4.0].map((tVal) => {
-                      const x = mapX(tVal, 4.0);
+                    {mmTicks.map((tVal) => {
+                      const x = mapX(tVal, mmMaxT);
                       return (
                         <g key={tVal}>
                           <line
@@ -1015,11 +1121,11 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                     {mmResult.fault_start_s !== undefined && mmResult.fault_clear_s !== undefined && (
                       <>
                         <rect
-                          x={mapX(mmResult.fault_start_s, 4.0)}
+                          x={mapX(mmResult.fault_start_s, mmMaxT)}
                           y={PAD_TOP}
                           width={Math.max(
                             6,
-                            mapX(mmResult.fault_clear_s, 4.0) - mapX(mmResult.fault_start_s, 4.0)
+                            mapX(mmResult.fault_clear_s, mmMaxT) - mapX(mmResult.fault_start_s, mmMaxT)
                           )}
                           height={SVG_HEIGHT - PAD_TOP - PAD_BOTTOM}
                           fill="#fef08a"
@@ -1028,7 +1134,7 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                           strokeWidth="1.2"
                         />
                         <text
-                          x={mapX(mmResult.fault_start_s, 4.0) + 4}
+                          x={mapX(mmResult.fault_start_s, mmMaxT) + 4}
                           y={PAD_TOP + 14}
                           fontSize="9"
                           fill="#854d0e"

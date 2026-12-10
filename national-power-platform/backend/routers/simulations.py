@@ -93,6 +93,7 @@ def get_sim_router(
             fault_start_s=req.fault_start_time_s,
             sim_duration_s=req.sim_duration_s,
             calc_cct=req.calc_cct,
+            inertia_overrides=req.inertia_overrides,
         )
 
     return router

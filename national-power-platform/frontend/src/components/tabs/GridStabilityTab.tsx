@@ -914,7 +914,14 @@ export const GridStabilityTab: React.FC<GridStabilityTabProps> = ({
                           >
                             <td className="py-2 px-3 text-slate-400 font-bold">#{l.id}</td>
                             <td className="py-2 px-3 font-sans font-bold text-slate-900">
-                              {l.name}
+                              <span className="inline-flex items-center gap-1.5">
+                                <span>{l.name}</span>
+                                {l.is_transformer && (
+                                  <span className="px-1.5 py-0.5 rounded bg-purple-100 text-[#500b50] text-[9px] font-black uppercase">
+                                    Tx
+                                  </span>
+                                )}
+                              </span>
                             </td>
                             <td className="py-2 px-3 text-slate-500">
                               #{l.from_bus} → #{l.to_bus}

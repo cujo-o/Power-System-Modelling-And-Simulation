@@ -179,10 +179,10 @@ def parse_matpower_m_file(content: str, filename: str = "uploaded_model.m") -> p
         first_bus = next(iter(bus_map.values()))[0]
         pp.create_ext_grid(net, bus=first_bus, vm_pu=1.04, name="Reference Grid")
 
-    # 5. Parse mpc.branch matrix
+    # 5. Parse mpc.branch matrix (creating transformers for inter-voltage / tap branches)
     branch_match = re.search(r"(?:mpc\.)?branch\s*=\s*\[([\s\S]*?)\];", content)
     if branch_match:
-        line_idx = 1
+        branch_idx = 1
         for raw_line in branch_match.group(1).strip().splitlines():
             nums = _extract_numeric_tokens(raw_line)
             if len(nums) < 5:
@@ -196,34 +196,96 @@ def parse_matpower_m_file(content: str, filename: str = "uploaded_model.m") -> p
             r_pu = max(1e-5, nums[2])
             x_pu = max(1e-4, nums[3])
             b_pu = max(0.0, nums[4])
-            rate_a = nums[5] if (len(nums) > 5 and nums[5] > 0) else 500.0
+            rate_a = nums[5] if (len(nums) > 5 and nums[5] > 0) else 0.0
+            tap_ratio = nums[8] if len(nums) > 8 else 0.0
+            shift_deg = nums[9] if len(nums) > 9 else 0.0
             branch_in_service = (int(nums[10]) != 0) if len(nums) > 10 else True
 
-            vn_kv = float(net.bus.at[f_bus, "vn_kv"])
-            z_base = (vn_kv ** 2) / base_mva
-            r_ohm = r_pu * z_base
-            x_ohm = x_pu * z_base
-            # Total line charging susceptance B = b_pu / z_base -> C (nF) = B / omega * 1e9
-            c_nf = (b_pu / z_base) / OMEGA_50HZ * 1e9 if b_pu > 0 else 10.0
-            max_i_ka = max(0.2, rate_a / (SQRT_3 * vn_kv))
+            vn_f = float(net.bus.at[f_bus, "vn_kv"])
+            vn_t = float(net.bus.at[t_bus, "vn_kv"])
+            f_name = str(net.bus.at[f_bus, "name"])
+            t_name = str(net.bus.at[t_bus, "name"])
 
-            f_name = net.bus.at[f_bus, "name"]
-            t_name = net.bus.at[t_bus, "name"]
+            is_voltage_step = abs(vn_f - vn_t) > 1e-3
+            has_off_nominal_tap = tap_ratio > 0.0 and abs(tap_ratio - 1.0) > 1e-4
+            has_phase_shift = abs(shift_deg) > 1e-4
+            is_transformer = is_voltage_step or has_off_nominal_tap or has_phase_shift
 
-            pp.create_line_from_parameters(
-                net,
-                from_bus=f_bus,
-                to_bus=t_bus,
-                length_km=1.0,
-                r_ohm_per_km=r_ohm,
-                x_ohm_per_km=x_ohm,
-                c_nf_per_km=c_nf,
-                max_i_ka=max_i_ka,
-                in_service=branch_in_service,
-                name=f"{f_name} - {t_name}",
-                index=line_idx,
-            )
-            line_idx += 1
+            if is_transformer:
+                # pandapower requires vn_hv_kv >= vn_lv_kv
+                if vn_f >= vn_t:
+                    hv_bus, lv_bus = f_bus, t_bus
+                    vn_hv_kv, vn_lv_kv = vn_f, vn_t
+                    tap_side = "hv"
+                    eff_shift = shift_deg
+                else:
+                    hv_bus, lv_bus = t_bus, f_bus
+                    vn_hv_kv, vn_lv_kv = vn_t, vn_f
+                    tap_side = "lv"
+                    eff_shift = -shift_deg
+
+                sn_mva = rate_a if rate_a > 0.0 else max(base_mva, 300.0)
+                scale = sn_mva / base_mva
+                r_tr_pu = r_pu * scale
+                x_tr_pu = x_pu * scale
+                z_tr_pu = math.hypot(r_tr_pu, x_tr_pu)
+
+                vk_percent = max(0.5, z_tr_pu * 100.0)
+                vkr_percent = min(vk_percent * 0.99, max(0.0, r_tr_pu * 100.0))
+
+                if has_off_nominal_tap:
+                    tap_step_pct = abs(tap_ratio - 1.0) * 100.0
+                    tap_pos = 1 if tap_ratio >= 1.0 else -1
+                else:
+                    tap_step_pct = 1.0
+                    tap_pos = 0
+
+                pp.create_transformer_from_parameters(
+                    net,
+                    hv_bus=hv_bus,
+                    lv_bus=lv_bus,
+                    sn_mva=sn_mva,
+                    vn_hv_kv=vn_hv_kv,
+                    vn_lv_kv=vn_lv_kv,
+                    vkr_percent=vkr_percent,
+                    vk_percent=vk_percent,
+                    pfe_kw=0.0,
+                    i0_percent=0.0,
+                    shift_degree=eff_shift,
+                    tap_side=tap_side,
+                    tap_neutral=0,
+                    tap_min=-10,
+                    tap_max=10,
+                    tap_step_percent=tap_step_pct,
+                    tap_pos=tap_pos,
+                    in_service=branch_in_service,
+                    name=f"{f_name} - {t_name} ({int(round(vn_hv_kv))}/{int(round(vn_lv_kv))}kV Tx)",
+                    index=branch_idx,
+                )
+            else:
+                effective_rate = rate_a if rate_a > 0.0 else 500.0
+                z_base = (vn_f ** 2) / base_mva
+                r_ohm = r_pu * z_base
+                x_ohm = x_pu * z_base
+                # Total line charging susceptance B = b_pu / z_base -> C (nF) = B / omega * 1e9
+                c_nf = (b_pu / z_base) / OMEGA_50HZ * 1e9 if b_pu > 0 else 10.0
+                max_i_ka = max(0.2, effective_rate / (SQRT_3 * vn_f))
+
+                pp.create_line_from_parameters(
+                    net,
+                    from_bus=f_bus,
+                    to_bus=t_bus,
+                    length_km=1.0,
+                    r_ohm_per_km=r_ohm,
+                    x_ohm_per_km=x_ohm,
+                    c_nf_per_km=c_nf,
+                    max_i_ka=max_i_ka,
+                    in_service=branch_in_service,
+                    name=f"{f_name} - {t_name}",
+                    index=branch_idx,
+                )
+
+            branch_idx += 1
 
     # Attempt an initial power flow pass so steady-state operating points are pre-populated
     try:

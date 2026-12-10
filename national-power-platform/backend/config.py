@@ -1,6 +1,8 @@
 """Platform configuration, Nigerian Grid Code limits, and standard conductor parameters."""
 
+import hashlib
 import os
+import secrets
 from dataclasses import dataclass, field
 from typing import Dict, List
 
@@ -30,6 +32,18 @@ def _parse_csv_env(name: str, default: str = "") -> List[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _resolve_auth_secret() -> str:
+    explicit = os.getenv("AUTH_SECRET", "").strip()
+    if explicit:
+        return explicit
+    # Derive a stable secret when ADMIN_PASSWORD is configured so tokens survive restarts;
+    # otherwise use an ephemeral cryptographically strong key.
+    admin_seed = os.getenv("ADMIN_PASSWORD", "").strip()
+    if admin_seed:
+        return hashlib.sha256(f"ml4ps-auth-secret:{admin_seed}".encode("utf-8")).hexdigest()
+    return secrets.token_hex(32)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Immutable runtime settings and statutory Nigerian Grid Code operating limits."""
@@ -39,7 +53,7 @@ class Settings:
         "AC power flow, contingency, transient dynamics, and governor load-sharing "
         "engine for the Nigerian Electricity Supply Industry (NESI) transmission grid."
     )
-    APP_VERSION: str = "2.1.0"
+    APP_VERSION: str = "2.2.0"
 
     # Nigerian Grid Code statutory operating bounds
     V_MIN_PU: float = 0.95
@@ -50,9 +64,12 @@ class Settings:
     LINE_THERMAL_LIMIT_PCT: float = 100.0
     DEFAULT_GRID_STIFFNESS_MW_PER_HZ: float = 3500.0
 
-    # Optional environment-configured root admin and CORS origins
+    # Optional environment-configured root admin, signing secret, and CORS origins
     ADMIN_EMAIL: str = field(default_factory=lambda: os.getenv("ADMIN_EMAIL", "").strip().lower())
     ADMIN_PASSWORD: str = field(default_factory=lambda: os.getenv("ADMIN_PASSWORD", "").strip())
+    AUTH_SECRET: str = field(default_factory=_resolve_auth_secret)
+    SUPABASE_JWT_SECRET: str = field(default_factory=lambda: os.getenv("SUPABASE_JWT_SECRET", "").strip())
+    TOKEN_TTL_SECONDS: int = 86_400
     CORS_ORIGINS: List[str] = field(default_factory=lambda: _parse_csv_env("CORS_ORIGINS", "*"))
 
 

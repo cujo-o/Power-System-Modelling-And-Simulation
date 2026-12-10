@@ -1,11 +1,11 @@
 /**
  * Platform authentication and cross-device access request helpers.
  * Coordinates Supabase (`access_requests` table + fallback system row), backend
- * auth endpoints, and localStorage session persistence.
+ * HS256-authenticated endpoints, and localStorage session persistence.
  */
 
 import { supabase } from '@/lib/supabase';
-import { API_BASE, fetchWithTimeout } from '@/lib/apiClient';
+import { API_BASE, fetchWithTimeout, setAuthToken } from '@/lib/apiClient';
 
 export interface PlatformUser {
   id: string;
@@ -35,6 +35,31 @@ const ENV_ADMIN_EMAILS = (process.env.NEXT_PUBLIC_ADMIN_EMAIL || '')
   .filter(Boolean);
 
 const ENV_ADMIN_PASSWORD = process.env.NEXT_PUBLIC_ADMIN_PASSWORD || '';
+
+/** Computes a SHA-256 hex digest in the browser so plaintext passwords are not stored in fallback rows. */
+async function hashPasswordForStorage(plain: string): Promise<string> {
+  const clean = plain.trim();
+  if (!clean) return '';
+  if (clean.startsWith('sha256:')) return clean;
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(clean);
+    const buf = await window.crypto.subtle.digest('SHA-256', encoded);
+    const hex = Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `sha256:${hex}`;
+  }
+  return clean;
+}
+
+async function matchesStoredPassword(plain: string, stored: string): Promise<boolean> {
+  if (!stored) return true;
+  if (stored.startsWith('sha256:')) {
+    const hashed = await hashPasswordForStorage(plain);
+    return hashed === stored;
+  }
+  return stored === plain;
+}
 
 export function isConfiguredAdminRole(
   role?: string,
@@ -91,6 +116,7 @@ export function persistSession(user: PlatformUser | null): void {
   if (!user) {
     localStorage.removeItem('ml4ps_user');
     localStorage.removeItem('nesi_user');
+    setAuthToken(null);
     return;
   }
   const serialized = JSON.stringify(user);
@@ -118,7 +144,7 @@ function normalizeRequestRecord(r: Record<string, unknown>): AccessRequestRecord
 }
 
 /**
- * Fetches access requests from Supabase, backend fallback store, and localStorage.
+ * Fetches access requests from Supabase, authenticated backend admin store, and localStorage.
  * Returns `remoteReachable` so callers never mistake a network error for an empty database.
  */
 export async function fetchAllPlatformAccessRequests(): Promise<{
@@ -186,16 +212,19 @@ export async function fetchAllPlatformAccessRequests(): Promise<{
 
 /**
  * Persists a newly submitted or updated access request across localStorage,
- * Supabase, and the backend fallback endpoint.
+ * Supabase (with SHA-256 hashed password), and the backend endpoint.
  */
 export async function persistPlatformAccessRequest(
   record: AccessRequestRecord,
   allRecords?: AccessRequestRecord[]
-): Promise<void> {
+): Promise<{ accessToken?: string }> {
   const existing = allRecords ?? (await fetchAllPlatformAccessRequests()).requests;
+  const hashedPassword = record.password ? await hashPasswordForStorage(record.password) : '';
+  const safeRecord: AccessRequestRecord = { ...record, password: hashedPassword };
+
   const merged = [
-    record,
-    ...existing.filter((r) => r.email.toLowerCase() !== record.email.toLowerCase()),
+    safeRecord,
+    ...existing.filter((r) => r.email.toLowerCase() !== safeRecord.email.toLowerCase()),
   ];
 
   if (typeof window !== 'undefined') {
@@ -206,7 +235,7 @@ export async function persistPlatformAccessRequest(
 
   if (supabase) {
     try {
-      await supabase.from('access_requests').upsert([record], { onConflict: 'email' });
+      await supabase.from('access_requests').upsert([safeRecord], { onConflict: 'email' });
     } catch {}
 
     try {
@@ -216,7 +245,9 @@ export async function persistPlatformAccessRequest(
         .eq('name', SYSTEM_REQ_ROW_NAME)
         .maybeSingle();
 
-      const serialized = JSON.stringify(merged);
+      // Strip password hashes from the shared grid_models fallback metadata row
+      const sanitizedMerged = merged.map((r) => ({ ...r, password: '' }));
+      const serialized = JSON.stringify(sanitizedMerged);
       if (existingSys?.id) {
         await supabase
           .from('grid_models')
@@ -239,8 +270,10 @@ export async function persistPlatformAccessRequest(
     } catch {}
   }
 
+  let accessToken: string | undefined;
   try {
-    await fetchWithTimeout(
+    // Send raw password over HTTPS to backend so backend hashes it with salted PBKDF2
+    const res = await fetchWithTimeout(
       `${API_BASE}/api/auth/request-access`,
       {
         method: 'POST',
@@ -249,12 +282,61 @@ export async function persistPlatformAccessRequest(
       },
       10_000
     );
+    if (res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (typeof body?.access_token === 'string' && body.access_token) {
+        accessToken = body.access_token;
+        setAuthToken(body.access_token);
+      }
+    }
+  } catch {}
+
+  return { accessToken };
+}
+
+/** Admin action helper: updates role/status on both backend (`PATCH /api/admin/requests/{email}`) and Supabase. */
+export async function updatePlatformAccessRequestAdmin(
+  record: AccessRequestRecord,
+  allRecords: AccessRequestRecord[]
+): Promise<void> {
+  await persistPlatformAccessRequest(record, allRecords);
+  try {
+    await fetchWithTimeout(
+      `${API_BASE}/api/admin/requests/${encodeURIComponent(record.email)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: record.role, status: record.status }),
+      },
+      10_000
+    );
+  } catch {}
+}
+
+/** Silently attempts backend login to obtain a backend-signed HS256 Bearer token. */
+async function tryAcquireBackendToken(email: string, password: string): Promise<void> {
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/api/auth/login`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      },
+      10_000
+    );
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (typeof data?.access_token === 'string' && data.access_token) {
+        setAuthToken(data.access_token);
+      }
+    }
   } catch {}
 }
 
 /**
- * Verifies user credentials across environment admin settings, Supabase Auth,
- * the cross-device access request store, and the backend `/api/auth/login` endpoint.
+ * Verifies user credentials across backend `/api/auth/login`, Supabase Auth,
+ * environment admin settings, and the cross-device access request store.
  */
 export async function authenticateUser(
   rawEmail: string,
@@ -266,6 +348,7 @@ export async function authenticateUser(
     ENV_ADMIN_EMAILS.includes(cleanEmail) &&
     (!ENV_ADMIN_PASSWORD || password === ENV_ADMIN_PASSWORD)
   ) {
+    await tryAcquireBackendToken(cleanEmail, password);
     return {
       user: {
         id: 'env-admin',
@@ -283,6 +366,11 @@ export async function authenticateUser(
         password,
       });
       if (!error && data?.user) {
+        if (data.session?.access_token) {
+          setAuthToken(data.session.access_token);
+        }
+        // Prefer backend HS256 token if the backend also holds this account
+        await tryAcquireBackendToken(cleanEmail, password);
         const meta = data.user.user_metadata || {};
         const isAdm = isConfiguredAdminRole(meta.role, meta.is_admin, cleanEmail);
         return {
@@ -298,30 +386,7 @@ export async function authenticateUser(
     } catch {}
   }
 
-  const { requests } = await fetchAllPlatformAccessRequests();
-  const found = requests.find((r) => r.email.toLowerCase() === cleanEmail);
-
-  if (found) {
-    if (found.status === 'pending') {
-      return { error: 'Your account request is pending administrator approval.' };
-    }
-    if (found.status === 'rejected') {
-      return { error: 'Your account request was declined by an administrator.' };
-    }
-    if (found.password && found.password !== password) {
-      return { error: 'Incorrect password.' };
-    }
-    return {
-      user: {
-        id: found.id,
-        name: found.full_name,
-        email: cleanEmail,
-        role: found.role,
-        institution: found.institution,
-      },
-    };
-  }
-
+  // Primary backend PBKDF2 login (issues signed HS256 token)
   try {
     const res = await fetchWithTimeout(
       `${API_BASE}/api/auth/login`,
@@ -335,6 +400,9 @@ export async function authenticateUser(
 
     if (res.ok) {
       const data = await res.json();
+      if (typeof data?.access_token === 'string' && data.access_token) {
+        setAuthToken(data.access_token);
+      }
       const userObj = data.user || data;
       const isAdm = isConfiguredAdminRole(
         userObj.role,
@@ -352,15 +420,40 @@ export async function authenticateUser(
       };
     }
 
-    const errData = await res.json().catch(() => ({}));
+    if (res.status === 403) {
+      const errData = await res.json().catch(() => ({}));
+      return { error: errData?.detail || 'Account is not approved.' };
+    }
+  } catch {}
+
+  // Fallback check against Supabase / local access_requests table
+  const { requests } = await fetchAllPlatformAccessRequests();
+  const found = requests.find((r) => r.email.toLowerCase() === cleanEmail);
+
+  if (found) {
+    if (found.status === 'pending') {
+      return { error: 'Your account request is pending administrator approval.' };
+    }
+    if (found.status === 'rejected') {
+      return { error: 'Your account request was declined by an administrator.' };
+    }
+    if (found.password && !(await matchesStoredPassword(password, found.password))) {
+      return { error: 'Incorrect password.' };
+    }
     return {
-      error:
-        errData?.detail ||
-        'Account not found or not yet approved. Use Request Access to apply.',
+      user: {
+        id: found.id,
+        name: found.full_name,
+        email: cleanEmail,
+        role: found.role,
+        institution: found.institution,
+      },
     };
-  } catch {
-    return { error: 'Could not connect to server. Check your internet connection.' };
   }
+
+  return {
+    error: 'Account not found or incorrect password. Use Request Access to apply.',
+  };
 }
 
 /**

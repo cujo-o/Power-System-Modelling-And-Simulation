@@ -847,6 +847,16 @@ export const GridProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             newBuses: Array.isArray(varsToRun?.newBuses) ? varsToRun.newBuses : [],
             newLines: Array.isArray(varsToRun?.newLines) ? varsToRun.newLines : [],
             newGenerators: Array.isArray(varsToRun?.newGenerators) ? varsToRun.newGenerators : [],
+            disabledBuses: Array.isArray(varsToRun?.disabledBuses) ? varsToRun.disabledBuses : [],
+            disabledGenerators: Array.isArray(varsToRun?.disabledGenerators)
+              ? varsToRun.disabledGenerators
+              : [],
+            disabledLoads: Array.isArray(varsToRun?.disabledLoads) ? varsToRun.disabledLoads : [],
+            busOverrides: varsToRun?.busOverrides || {},
+            lineOverrides: varsToRun?.lineOverrides || {},
+            generatorOverrides: varsToRun?.generatorOverrides || {},
+            loadOverrides: varsToRun?.loadOverrides || {},
+            wideAreaScenario: varsToRun?.wideAreaScenario || undefined,
           },
           tripped_lines: tripsToRun.filter((id): id is number => typeof id === 'number'),
         };
@@ -870,54 +880,18 @@ export const GridProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
         if (Array.isArray(data.buses) && data.buses.length > 0) {
           rawBusesRef.current = data.buses;
+          setBuses(data.buses);
         }
         if (Array.isArray(data.lines) && data.lines.length > 0) {
           rawLinesRef.current = data.lines;
+          setLines(data.lines);
         }
-
-        const applied = applyElementOverridesToTelemetry(
-          rawBusesRef.current,
-          rawLinesRef.current,
-          varsToRun,
-          tripsToRun
-        );
-
-        setBuses(applied.buses);
-        setLines(applied.lines);
-
-        const hasOverrides =
-          Object.keys(varsToRun.generatorOverrides || {}).length > 0 ||
-          Object.keys(varsToRun.loadOverrides || {}).length > 0 ||
-          (varsToRun.disabledGenerators?.length || 0) > 0 ||
-          (varsToRun.disabledLoads?.length || 0) > 0 ||
-          (varsToRun.wideAreaScenario?.activeEvent || 'NONE') !== 'NONE';
-
-        const totalGenMw = hasOverrides
-          ? Number(
-              applied.buses
-                .reduce((acc, b) => acc + (b.p_mw < 0 ? Math.abs(b.p_mw) : 0), 0)
-                .toFixed(1)
-            )
-          : data.total_gen_mw ?? 0.0;
-
-        const totalLoadMw = hasOverrides
-          ? Number(
-              applied.buses
-                .reduce((acc, b) => acc + (b.p_mw > 0 ? b.p_mw : 0), 0)
-                .toFixed(1)
-            )
-          : data.total_load_mw ?? 0.0;
-
-        const baseFreq = data.frequency ?? 50.0;
-        const settledFreq = Number(
-          Math.max(47.5, Math.min(51.5, baseFreq + applied.frequencyDeltaHz)).toFixed(3)
-        );
 
         setSummary({
           converged: data.converged ?? true,
-          frequency: settledFreq,
-          total_gen_mw: totalGenMw,
-          total_load_mw: totalLoadMw,
+          frequency: data.frequency ?? 50.0,
+          total_gen_mw: data.total_gen_mw ?? 0.0,
+          total_load_mw: data.total_load_mw ?? 0.0,
           total_losses_mw: data.total_losses_mw ?? 0.0,
           message: data.message,
         });

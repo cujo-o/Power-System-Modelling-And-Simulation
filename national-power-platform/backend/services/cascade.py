@@ -7,7 +7,7 @@ import networkx as nx
 import pandapower as pp
 
 from models.schemas import PowerFlowVariables
-from services.power_flow import clean_float, solve_power_flow
+from services.power_flow import clean_float, compute_trafo_id_offset, solve_power_flow
 
 
 def run_cascading_simulation(
@@ -57,10 +57,17 @@ def run_cascading_simulation(
         tripped_lines=all_tripped,
     )
 
-    initial_names = [
-        str(base_net.line.at[lid, "name"]) if lid in base_net.line.index else f"Line #{lid}"
-        for lid in initial_list
-    ]
+    trafo_offset = compute_trafo_id_offset(base_net)
+
+    def _branch_name(branch_id: int) -> str:
+        if branch_id in base_net.line.index:
+            return str(base_net.line.at[branch_id, "name"])
+        raw_tid = branch_id - trafo_offset
+        if hasattr(base_net, "trafo") and raw_tid in base_net.trafo.index:
+            return str(base_net.trafo.at[raw_tid, "name"])
+        return f"Branch #{branch_id}"
+
+    initial_names = [_branch_name(lid) for lid in initial_list]
     timeline.append({
         "step": 0,
         "event_type": "INITIAL_TRIP",
@@ -118,6 +125,8 @@ def run_cascading_simulation(
     for lid in all_tripped:
         if lid in post_net.line.index:
             post_net.line.at[lid, "in_service"] = False
+        elif hasattr(post_net, "trafo") and (lid - trafo_offset) in post_net.trafo.index:
+            post_net.trafo.at[lid - trafo_offset, "in_service"] = False
 
     island_details = []
     try:
@@ -180,10 +189,11 @@ def run_cascading_simulation(
     except Exception:
         island_details = []
 
+    total_branches = len(base_net.line) + (len(base_net.trafo) if hasattr(base_net, "trafo") else 0)
     degraded_islands = [isl for isl in island_details if isl["status"] != "SYNCHRONOUS_ONLINE"]
     if island_details and len(degraded_islands) == len(island_details):
         overall_status = "TOTAL_BLACKOUT"
-    elif len(island_details) > 1 or degraded_islands or len(all_tripped) >= max(1, int(len(base_net.line) * 0.4)):
+    elif len(island_details) > 1 or degraded_islands or len(all_tripped) >= max(1, int(total_branches * 0.4)):
         overall_status = "PARTIAL_SYSTEM_COLLAPSE"
     else:
         overall_status = "STABILIZED_POST_CONTINGENCY"

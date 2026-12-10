@@ -5,10 +5,11 @@ import logging
 from typing import Any, Dict, Optional, Tuple
 
 import pandapower as pp
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from models.schemas import LoadPayloadRequest
 from services.parser import extract_model_metadata, parse_network_file
+from services.security import require_admin
 
 logger = logging.getLogger("models_router")
 
@@ -72,8 +73,11 @@ def get_model_router(
     router = APIRouter(tags=["Models"])
 
     @router.post("/upload")
-    async def upload_model(file: UploadFile = File(...)):
-        """Parses an uploaded MATPOWER (.m) or pandapower (.json) file and activates it."""
+    async def upload_model(
+        file: UploadFile = File(...),
+        _admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        """Parses an uploaded MATPOWER (.m) or pandapower (.json) file and activates it (admin only)."""
         try:
             raw_bytes = await file.read()
             text_content = raw_bytes.decode("utf-8", errors="replace")
@@ -150,8 +154,11 @@ def get_model_router(
         return [_public_meta(entry, active_id) for entry in model_registry.values()]
 
     @router.delete("/{model_id:path}")
-    async def delete_model(model_id: str):
-        """Removes a model from solver memory and advances the active model pointer if needed."""
+    async def delete_model(
+        model_id: str,
+        _admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        """Removes a model from solver memory and advances the active model pointer if needed (admin only)."""
         key = _find_entry_key(model_registry, model_id)
         if key is not None:
             model_registry.pop(key, None)
