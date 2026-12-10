@@ -109,3 +109,23 @@ def test_power_flow_applies_ac_element_overrides_and_disruptions(matpower_330kv:
     flood_res = solve_power_flow(net, model_name="NESI Mini", pf_variables=flood_vars)
     assert flood_res["converged"] is True
     assert flood_res["frequency"] < 50.0
+
+
+def test_bundled_open_source_10bus_benchmark_converges():
+    import os
+
+    sample_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "examples",
+        "case_nesi_sample_10bus.m",
+    )
+    net = parse_matpower_m_file(sample_path)
+    assert len(net.bus) == 10
+    assert len(net.trafo) == 1
+    assert len(net.line) == 10
+
+    res = solve_power_flow(net, model_name="case_nesi_sample_10bus.m")
+    assert res["converged"] is True
+    assert len(res["buses"]) == 10
+    assert len(res["lines"]) == 11
+    assert any(br.get("is_transformer") for br in res["lines"])

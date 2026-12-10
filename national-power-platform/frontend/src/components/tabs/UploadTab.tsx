@@ -367,6 +367,16 @@ export const UploadTab: React.FC = () => {
           <p className="text-xs text-slate-500 mt-0.5">
             Drag and drop a <code>.m</code> or <code>.json</code> case file here, or choose from disk.
           </p>
+          <p className="text-[11px] text-slate-500 mt-1.5">
+            Need a quick open-source test case?{' '}
+            <a
+              href="/samples/case_nesi_sample_10bus.m"
+              download="case_nesi_sample_10bus.m"
+              className="font-bold text-[#500b50] hover:underline"
+            >
+              Download sample 10-bus 330/132 kV MATPOWER benchmark (.m)
+            </a>
+          </p>
         </div>
 
         <input

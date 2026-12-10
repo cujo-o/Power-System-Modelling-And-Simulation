@@ -135,8 +135,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {!isCompact && (
-          <div className="p-3 border-t border-white/10">
-            <p className="text-[10px] text-white/50 text-center leading-snug">
+          <div className="p-3 border-t border-white/10 space-y-1.5 text-center">
+            <a
+              href="https://github.com/cujo-o/Power-System-Modelling-And-Simulation"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block text-[10px] font-semibold text-white/75 hover:text-white underline-offset-2 hover:underline transition"
+            >
+              Open Source (MIT) • GitHub
+            </a>
+            <p className="text-[10px] text-white/50 leading-snug">
               Copyright 2026 National Power System Modelling &amp; Simulation Platform • ML4PS FUT Minna
             </p>
           </div>

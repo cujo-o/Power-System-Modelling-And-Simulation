@@ -1,6 +1,11 @@
 # National Power System Modelling and Simulation Platform
 
-Web-based engineering workspace for modelling, stability analysis, contingency screening, and electricity market simulation of the Nigerian Electricity Supply Industry (NESI) 330 kV and 132 kV transmission networks.
+[![CI](https://github.com/cujo-o/Power-System-Modelling-And-Simulation/actions/workflows/ci.yml/badge.svg)](https://github.com/cujo-o/Power-System-Modelling-And-Simulation/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
+[![Next.js 16](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
+
+Open-source web-based engineering workspace for modelling, stability analysis, contingency screening, and electricity market simulation of the Nigerian Electricity Supply Industry (NESI) 330 kV and 132 kV transmission networks.
 
 Developed by the **Machine Learning 4 Power Systems (ML4PS)** research group, Department of Electrical & Electronics Engineering, **Federal University of Technology, Minna**.
 
@@ -154,3 +159,19 @@ Open `http://localhost:3000`.
 
 - **Backend (Render)**: Root directory `national-power-platform/backend`, build command `pip install -r requirements.txt`, start command `uvicorn main:app --host 0.0.0.0 --port $PORT`.
 - **Frontend (Vercel)**: Root directory `national-power-platform/frontend`, standard Next.js preset, configure `NEXT_PUBLIC_*` environment variables in project settings.
+
+---
+
+## Sample Benchmark & Reproducibility
+
+- A ready-to-run open-source 10-bus 330/132 kV MATPOWER v2 benchmark (including an off-nominal step-down transformer and parallel double circuit) is bundled at [`national-power-platform/backend/examples/case_nesi_sample_10bus.m`](national-power-platform/backend/examples/case_nesi_sample_10bus.m) and downloadable directly inside the platform's **Upload** and **About** views.
+- Operational Deck scenarios (setpoints, per-element overrides, wide-area disruptions, and tripped breakers) can be exported and imported as portable `ml4ps-scenario/v1` JSON files for reproducible studies.
+
+---
+
+## Open Source, Contributing & Citation
+
+- **License**: Released under the [MIT License](LICENSE).
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
+- **Security**: See [SECURITY.md](SECURITY.md) for vulnerability disclosure and self-hosting guidelines.
+- **Citation**: Citation metadata is available in [CITATION.cff](CITATION.cff) (or click **Cite this repository** on GitHub).

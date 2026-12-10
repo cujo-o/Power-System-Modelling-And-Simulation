@@ -13,9 +13,15 @@ import {
   Image as ImageIcon,
   Search,
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { TooltipBadge } from '@/components/ui/TooltipBadge';
 import { DynamicSimResult, MultiMachineResult, BusData } from '@/types/grid';
+import {
+  LumpedSecondaryCharts,
+  MultiMachineSecondaryCharts,
+} from './dynamics/SecondaryDynamicsCharts';
 
 export interface DynamicsTabProps {
   dynResult: DynamicSimResult | null;
@@ -113,11 +119,13 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
   const [mmError, setMmError] = useState<string | null>(null);
   const [mmResult, setMmResult] = useState<MultiMachineResult | null>(null);
 
-  // Hover inspection state
+  // Hover inspection and collapsible chart state
   const [hoveredFreqTime, setHoveredFreqTime] = useState<number | null>(null);
   const [hoveredMmTime, setHoveredMmTime] = useState<number | null>(null);
   const [hoveredGenId, setHoveredGenId] = useState<number | string | null>(null);
   const [genSearchQuery, setGenSearchQuery] = useState('');
+  const [freqPlotOpen, setFreqPlotOpen] = useState(true);
+  const [anglePlotOpen, setAnglePlotOpen] = useState(true);
 
   const freqSvgRef = useRef<SVGSVGElement | null>(null);
   const angleSvgRef = useRef<SVGSVGElement | null>(null);
@@ -610,43 +618,54 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
             </div>
           )}
 
-          {/* Frequency Trajectory Plot */}
+          {/* Primary Frequency Trajectory Plot (Collapsible, open by default) */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-200 gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="h-3 w-3 rounded-full bg-emerald-600" />
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 gap-3">
+              <button
+                type="button"
+                onClick={() => setFreqPlotOpen((v) => !v)}
+                className="flex items-center gap-2.5 text-left"
+              >
+                <div className="h-3 w-3 rounded-full bg-emerald-600 shrink-0" />
                 <h3 className="text-sm font-bold text-slate-900 tracking-tight flex items-center">
                   <span>Center-of-Inertia Frequency Response: f(t)</span>
-                  <TooltipBadge content="12-second time-domain frequency trajectory following the sudden generation deficit." />
+                  <TooltipBadge content="Time-domain frequency trajectory following the sudden generation deficit." />
                 </h3>
-              </div>
+                <span className="p-0.5 text-slate-400">
+                  {freqPlotOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                </span>
+              </button>
 
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => exportAsPNG(freqSvgRef, 'Frequency_Response')}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
-                >
-                  <ImageIcon className="h-3.5 w-3.5 text-cyan-600" />
-                  <span>PNG</span>
-                </button>
-                <button
-                  onClick={() => exportAsSVG(freqSvgRef, 'Frequency_Response')}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
-                >
-                  <Download className="h-3.5 w-3.5 text-emerald-600" />
-                  <span>SVG</span>
-                </button>
-                <button
-                  onClick={exportFrequencyCSV}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
-                  <span>CSV</span>
-                </button>
-              </div>
+              {freqPlotOpen && (
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => exportAsPNG(freqSvgRef, 'Frequency_Response')}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-cyan-600" />
+                    <span>PNG</span>
+                  </button>
+                  <button
+                    onClick={() => exportAsSVG(freqSvgRef, 'Frequency_Response')}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
+                  >
+                    <Download className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>SVG</span>
+                  </button>
+                  <button
+                    onClick={exportFrequencyCSV}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
+                    <span>CSV</span>
+                  </button>
+                </div>
+              )}
             </div>
 
-            <div className="relative mt-4 overflow-x-auto select-none">
+            {freqPlotOpen && (
+              <div className="border-t border-slate-200">
+                <div className="relative mt-4 overflow-x-auto select-none">
               {dynResult ? (
                 <div className="relative">
                   <svg
@@ -864,7 +883,17 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                 Hover over plot to inspect values
               </span>
             </div>
+              </div>
+            )}
           </div>
+
+          {dynResult && (
+            <LumpedSecondaryCharts
+              dynResult={dynResult}
+              freqMaxT={freqMaxT}
+              freqTicks={freqTicks}
+            />
+          )}
         </div>
       )}
 
@@ -1007,43 +1036,54 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
             </div>
           )}
 
-          {/* Rotor Angle Plot */}
+          {/* Primary Rotor Angle Plot (Collapsible, open by default) */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-200 gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="h-3 w-3 rounded-full bg-cyan-600" />
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 gap-3">
+              <button
+                type="button"
+                onClick={() => setAnglePlotOpen((v) => !v)}
+                className="flex items-center gap-2.5 text-left"
+              >
+                <div className="h-3 w-3 rounded-full bg-cyan-600 shrink-0" />
                 <h3 className="text-sm font-bold text-slate-900 tracking-tight flex items-center">
                   <span>Generator Rotor Angles (δ)</span>
                   <TooltipBadge content="Generator rotor angle trajectories following the 3-phase fault, showing pole slip above 180°." />
                 </h3>
-              </div>
+                <span className="p-0.5 text-slate-400">
+                  {anglePlotOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                </span>
+              </button>
 
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => exportAsPNG(angleSvgRef, 'MultiMachine_Angles')}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
-                >
-                  <ImageIcon className="h-3.5 w-3.5 text-cyan-600" />
-                  <span>PNG</span>
-                </button>
-                <button
-                  onClick={() => exportAsSVG(angleSvgRef, 'MultiMachine_Angles')}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
-                >
-                  <Download className="h-3.5 w-3.5 text-emerald-600" />
-                  <span>SVG</span>
-                </button>
-                <button
-                  onClick={exportAngleCSV}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
-                  <span>CSV</span>
-                </button>
-              </div>
+              {anglePlotOpen && (
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => exportAsPNG(angleSvgRef, 'MultiMachine_Angles')}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-cyan-600" />
+                    <span>PNG</span>
+                  </button>
+                  <button
+                    onClick={() => exportAsSVG(angleSvgRef, 'MultiMachine_Angles')}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
+                  >
+                    <Download className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>SVG</span>
+                  </button>
+                  <button
+                    onClick={exportAngleCSV}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
+                    <span>CSV</span>
+                  </button>
+                </div>
+              )}
             </div>
 
-            <div className="relative mt-4 overflow-x-auto select-none">
+            {anglePlotOpen && (
+              <div className="border-t border-slate-200">
+                <div className="relative mt-4 overflow-x-auto select-none">
               {mmResult && mmPaths.length > 0 ? (
                 <div className="relative">
                   <svg
@@ -1259,7 +1299,19 @@ export const DynamicsTab: React.FC<DynamicsTabProps> = ({
                 </div>
               </div>
             )}
+              </div>
+            )}
           </div>
+
+          {mmResult && mmResult.trajectories.length > 0 && (
+            <MultiMachineSecondaryCharts
+              mmResult={mmResult}
+              mmMaxT={mmMaxT}
+              mmTicks={mmTicks}
+              breakerDuration={breakerDuration}
+              hoveredGenId={hoveredGenId}
+            />
+          )}
 
           {/* Plant CCT Summary Table */}
           {mmResult && mmResult.machines.length > 0 && (

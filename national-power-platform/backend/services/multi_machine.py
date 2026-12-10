@@ -216,8 +216,10 @@ def simulate_multi_machine(
             "fault_coupling": fault_coupling,
         })
 
-    def integrate_machine(spec: dict, clear_ms: float, record_curve: bool = False) -> tuple[bool, float, Optional[List[float]]]:
-        """Integrates one machine's swing trajectory using RK2; returns (is_stable, max_deg, angles)."""
+    def integrate_machine(
+        spec: dict, clear_ms: float, record_curve: bool = False
+    ) -> tuple[bool, float, Optional[List[float]], Optional[List[float]]]:
+        """Integrates one machine's swing trajectory using RK2; returns (is_stable, max_deg, angles, speeds_hz)."""
         t_clear = fault_start_s + (clear_ms / 1000.0)
         delta = spec["delta0_rad"]
         omega = 0.0  # Rotor speed deviation (rad/s)
@@ -227,14 +229,17 @@ def simulate_multi_machine(
         h_val = spec["h"]
         d_pu = spec["d"] * 0.015  # Normalized damping factor
         coeff = omega_s / (2.0 * h_val)
+        two_pi = 2.0 * math.pi
 
         max_deg = math.degrees(delta)
         angles = [] if record_curve else None
+        speeds = [] if record_curve else None
         stable = True
 
         for idx, t in enumerate(time_arr):
             if record_curve and idx % 4 == 0:
                 angles.append(round(math.degrees(delta), 2))
+                speeds.append(round(omega / two_pi, 3))
 
             if t < fault_start_s:
                 pe1 = pm
@@ -270,9 +275,9 @@ def simulate_multi_machine(
             if abs(deg) >= 180.0:
                 stable = False
                 if not record_curve:
-                    return False, max_deg, None
+                    return False, max_deg, None, None
 
-        return stable, max_deg, angles
+        return stable, max_deg, angles, speeds
 
     def solve_cct_ms(spec: dict) -> float:
         """Solves Critical Clearing Time (ms) via 8-step binary search in [20 ms, 400 ms]."""
@@ -297,7 +302,7 @@ def simulate_multi_machine(
     lowest_cct = 400.0
 
     for spec in machine_specs:
-        is_stable, max_deg, angles = integrate_machine(spec, fault_duration_ms, record_curve=True)
+        is_stable, max_deg, angles, speeds = integrate_machine(spec, fault_duration_ms, record_curve=True)
         cct_val = solve_cct_ms(spec) if calc_cct else 150.0
         lowest_cct = min(lowest_cct, cct_val)
 
@@ -309,6 +314,7 @@ def simulate_multi_machine(
             "id": spec["id"],
             "name": spec["name"],
             "angles": angles or [],
+            "speeds": speeds or [],
         })
         machines.append({
             "id": spec["id"],

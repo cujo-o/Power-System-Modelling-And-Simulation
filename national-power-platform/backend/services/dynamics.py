@@ -112,6 +112,9 @@ def simulate_transient_swing(
     def integrate(use_controls: bool, use_ufls: bool):
         freq_series = np.empty(n_steps, dtype=float)
         rocof_series = np.empty(n_steps, dtype=float)
+        p_mech_series = np.empty(n_steps, dtype=float)
+        p_shed_series = np.empty(n_steps, dtype=float)
+        p_dist_series = np.empty(n_steps, dtype=float)
 
         df = 0.0
         x_gov = 0.0
@@ -148,6 +151,14 @@ def simulate_transient_swing(
             k1 = derivatives(df, x_gov, d_pm, x_pss, p_dist, cumulative_shed_mw, use_controls)
             freq_series[idx] = max(45.0, round(f_now, 3))
             rocof_series[idx] = round(k1[0], 3)
+            p_mech_now = (
+                float(np.clip(d_pm, -0.1 * base_cap_mw, 0.35 * base_cap_mw))
+                if (use_controls and enable_governor)
+                else 0.0
+            )
+            p_mech_series[idx] = round(p_mech_now, 1)
+            p_shed_series[idx] = round(cumulative_shed_mw, 1)
+            p_dist_series[idx] = round(p_dist, 1)
 
             df_pred = df + k1[0] * dt
             xg_pred = x_gov + k1[1] * dt
@@ -160,12 +171,26 @@ def simulate_transient_swing(
             d_pm = float(np.clip(d_pm + 0.5 * (k1[2] + k2[2]) * dt, -0.1 * base_cap_mw, 0.35 * base_cap_mw))
             x_pss += 0.5 * (k1[3] + k2[3]) * dt
 
-        return freq_series, rocof_series, ufls_events, round(cumulative_shed_mw, 1)
+        return (
+            freq_series,
+            rocof_series,
+            p_mech_series,
+            p_shed_series,
+            p_dist_series,
+            ufls_events,
+            round(cumulative_shed_mw, 1),
+        )
 
-    f_protected, rocof_protected, ufls_events, total_shed_mw = integrate(
-        use_controls=True, use_ufls=enable_ufls
-    )
-    f_unmitigated, _, _, _ = integrate(use_controls=False, use_ufls=False)
+    (
+        f_protected,
+        rocof_protected,
+        p_mech_protected,
+        p_shed_protected,
+        p_dist_series,
+        ufls_events,
+        total_shed_mw,
+    ) = integrate(use_controls=True, use_ufls=enable_ufls)
+    f_unmitigated, rocof_unmitigated, _, _, _, _, _ = integrate(use_controls=False, use_ufls=False)
 
     # Metrics from full-resolution trajectory before downsampling
     post_mask = time_arr >= disturbance_start_s
@@ -180,6 +205,11 @@ def simulate_transient_swing(
         "time": [round(float(t), 2) for t in time_arr[::stride]],
         "f_unmitigated": [float(x) for x in f_unmitigated[::stride]],
         "f_protected": [float(x) for x in f_protected[::stride]],
+        "rocof_protected": [float(x) for x in rocof_protected[::stride]],
+        "rocof_unmitigated": [float(x) for x in rocof_unmitigated[::stride]],
+        "p_mech_mw": [float(x) for x in p_mech_protected[::stride]],
+        "p_shed_mw": [float(x) for x in p_shed_protected[::stride]],
+        "p_dist_mw": [float(x) for x in p_dist_series[::stride]],
         "nadir_hz": nadir_hz,
         "initial_rocof": initial_rocof,
         "settling_hz": settling_hz,

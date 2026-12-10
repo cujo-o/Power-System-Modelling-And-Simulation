@@ -15,6 +15,8 @@ import {
   Droplets,
   Flame,
   Sun,
+  Download,
+  Upload,
 } from 'lucide-react';
 import { TooltipBadge } from '@/components/ui/TooltipBadge';
 import { ApiResult } from '@/lib/apiClient';
@@ -155,6 +157,57 @@ export const GridStabilityTab: React.FC<GridStabilityTabProps> = ({
   );
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scenarioFileRef = useRef<HTMLInputElement | null>(null);
+  const [scenarioNotice, setScenarioNotice] = useState<string | null>(null);
+
+  /** Exports active operational setpoints, overrides, and tripped breakers as reproducible JSON. */
+  const handleExportScenarioJson = () => {
+    const payload = {
+      schema: 'ml4ps-scenario/v1',
+      exported_at: new Date().toISOString(),
+      model_name: currentDisplayName,
+      pf_variables: pfVariables,
+      tripped_lines: trippedLines,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = (currentDisplayName || 'grid').replace(/[^a-z0-9_-]+/gi, '_');
+    a.download = `scenario_${safeName}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  /** Imports a shared scenario JSON file, restores overrides/trips, and re-solves AC power flow. */
+  const handleImportScenarioJson = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || !parsed.pf_variables) {
+        setScenarioNotice('Invalid scenario JSON file (missing pf_variables).');
+        return;
+      }
+      const nextVars: ExtendedPowerFlowVariables = {
+        ...pfVariables,
+        ...parsed.pf_variables,
+      };
+      const nextTrips: number[] = Array.isArray(parsed.tripped_lines)
+        ? parsed.tripped_lines.filter((x: unknown): x is number => typeof x === 'number')
+        : [];
+      setPfVariables(nextVars);
+      onApplyCascadeTrips(nextTrips);
+      setScenarioNotice(`Imported scenario "${file.name}" and re-solved AC power flow.`);
+      setTimeout(() => setScenarioNotice(null), 4000);
+    } catch {
+      setScenarioNotice('Could not parse scenario JSON file.');
+    } finally {
+      if (scenarioFileRef.current) scenarioFileRef.current.value = '';
+    }
+  };
 
   const handleLiveParamChange = <K extends keyof ExtendedPowerFlowVariables>(
     field: K,
@@ -566,6 +619,32 @@ export const GridStabilityTab: React.FC<GridStabilityTabProps> = ({
                   className="border border-slate-300 rounded px-2.5 py-1 text-xs w-44 bg-white"
                 />
 
+                <input
+                  ref={scenarioFileRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => handleImportScenarioJson(e.target.files?.[0] || null)}
+                />
+
+                <button
+                  onClick={handleExportScenarioJson}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 font-semibold"
+                  title="Export reproducible scenario JSON (setpoints, overrides, tripped breakers)"
+                >
+                  <Download className="h-3 w-3 text-[#500b50]" />
+                  <span>Export JSON</span>
+                </button>
+
+                <button
+                  onClick={() => scenarioFileRef.current?.click()}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 font-semibold"
+                  title="Import a shared scenario JSON file"
+                >
+                  <Upload className="h-3 w-3 text-emerald-700" />
+                  <span>Import JSON</span>
+                </button>
+
                 <button
                   onClick={() => onReset()}
                   disabled={loading}
@@ -576,6 +655,19 @@ export const GridStabilityTab: React.FC<GridStabilityTabProps> = ({
                 </button>
               </div>
             </div>
+
+            {scenarioNotice && (
+              <div className="px-4 py-2 bg-purple-50 border-b border-purple-200 text-xs font-semibold text-[#500b50] flex items-center justify-between">
+                <span>{scenarioNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setScenarioNotice(null)}
+                  className="text-[11px] underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             {/* Wide-Area Disruptions Panel */}
             {deckCategory === 'disruptions' && (

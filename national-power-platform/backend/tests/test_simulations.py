@@ -41,6 +41,10 @@ def test_dynamics_damping_and_duration_controls():
     assert low_d["time"][-1] == 18.0
     assert high_d["nadir_hz"] > low_d["nadir_hz"]
     assert high_d["settling_hz"] > low_d["settling_hz"]
+    assert len(low_d["rocof_protected"]) == len(low_d["time"])
+    assert len(low_d["p_mech_mw"]) == len(low_d["time"])
+    assert len(low_d["p_shed_mw"]) == len(low_d["time"])
+    assert max(low_d["p_mech_mw"]) > 0.0
 
 
 def test_multi_machine_inertia_overrides_and_transformer_distances(
@@ -56,6 +60,7 @@ def test_multi_machine_inertia_overrides_and_transformer_distances(
     )
 
     assert len(base_mm["machines"]) >= 2
+    assert len(base_mm["trajectories"][0]["speeds"]) == len(base_mm["time"])
     m2_base = next(m for m in base_mm["machines"] if m["bus_node"] == "Bus #2")
     m2_high = next(m for m in high_h_mm["machines"] if m["bus_node"] == "Bus #2")
     assert m2_high["inertia_h"] == "10.0 s"

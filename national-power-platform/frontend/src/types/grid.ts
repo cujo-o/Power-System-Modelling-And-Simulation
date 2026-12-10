@@ -114,6 +114,7 @@ export interface MultiMachineResult {
     id: number | string;
     name: string;
     angles: number[];
+    speeds?: number[];
   }[];
   machines: {
     id: number | string;
@@ -279,6 +280,11 @@ export interface DynamicSimResult {
   time: number[];
   f_unmitigated: number[];
   f_protected: number[];
+  rocof_protected?: number[];
+  rocof_unmitigated?: number[];
+  p_mech_mw?: number[];
+  p_shed_mw?: number[];
+  p_dist_mw?: number[];
   nadir_hz: number;
   initial_rocof: number;
   settling_hz: number;

@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "National Power System Modelling and Simulation Platform (Nigeria)"
+message: "If you use this software in academic research or engineering reports, please cite it using the metadata below."
+type: software
+authors:
+  - name: "Machine Learning 4 Power Systems (ML4PS) Research Group"
+    affiliation: "Department of Electrical and Electronics Engineering, Federal University of Technology, Minna"
+repository-code: "https://github.com/cujo-o/Power-System-Modelling-And-Simulation"
+url: "https://national-power-simulation-platform.vercel.app"
+license: MIT
+version: "2.2.0"
+date-released: "2026-12-10"
+keywords:
+  - power-systems
+  - ac-power-flow
+  - pandapower
+  - matpower
+  - transient-stability
+  - single-line-diagram
+  - nigeria-grid
+  - open-source
