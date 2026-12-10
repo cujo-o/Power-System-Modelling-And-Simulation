@@ -129,7 +129,7 @@ const CollapsibleChartCard: React.FC<CollapsibleCardProps> = ({
   const [open, setOpen] = useState(defaultOpen);
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+    <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
       <div
         role="button"
         tabIndex={0}
@@ -140,7 +140,9 @@ const CollapsibleChartCard: React.FC<CollapsibleCardProps> = ({
             setOpen((prev) => !prev);
           }
         }}
-        className="w-full px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/70 transition cursor-pointer select-none"
+        className={`w-full px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/70 transition cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#500b50]/30 ${
+          open ? 'rounded-t-2xl' : 'rounded-2xl'
+        }`}
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />

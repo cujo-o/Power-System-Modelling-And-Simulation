@@ -232,42 +232,47 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       }
     }
 
-    const radius = N <= 8 ? 160 : Math.min(540, N * 10);
+    // Landscape elliptical BFS seed matching typical widescreen viewport (~1.7:1)
+    const radius = N <= 8 ? 140 : Math.min(440, N * 7.5);
+    const rx = radius * 1.45;
+    const ry = radius * 0.78;
     const cx = 820;
-    const cy = 540;
+    const cy = 500;
 
     const posArr: Point[] = Array.from({ length: N }, () => ({ x: 0, y: 0 }));
     bfsOrder.forEach((nodeIdx, orderIdx) => {
       const theta = (orderIdx / N) * 2 * Math.PI;
       posArr[nodeIdx] = {
-        x: cx + Math.cos(theta) * radius,
-        y: cy + Math.sin(theta) * radius,
+        x: cx + Math.cos(theta) * rx,
+        y: cy + Math.sin(theta) * ry,
       };
     });
 
-    const idealEdgeLen = N <= 8 ? 175 : Math.max(115, 155 - N * 0.35);
+    const nodeDegree = adj.map((nbrs) => nbrs.length);
+    const idealEdgeLen = N <= 10 ? 145 : Math.max(94, 130 - N * 0.35);
     const kSq = idealEdgeLen * idealEdgeLen;
-    const iterations = N > 120 ? 60 : N > 30 ? 110 : 90;
-    let temp = Math.min(145, radius * 0.7);
+    const iterations = N > 120 ? 65 : N > 30 ? 120 : 95;
+    let temp = Math.min(130, radius * 0.65);
     const dt = temp / iterations;
-    const minEdgeDist = 65;
+    const minEdgeDist = 56;
     const enableNodeEdgeRepulsion = N <= 150;
-    const enableEdgeUncrossing = edgePairs.length <= 150;
+    const enableEdgeUncrossing = edgePairs.length <= 160;
 
     for (let it = 0; it < iterations; it++) {
       const dispX = new Float64Array(N);
       const dispY = new Float64Array(N);
 
+      // Anisotropic repulsion (slightly wider horizontally for wide busbar labels)
       for (let i = 0; i < N; i++) {
         const ix = posArr[i].x;
         const iy = posArr[i].y;
         for (let j = i + 1; j < N; j++) {
           const dx = ix - posArr[j].x;
           const dy = iy - posArr[j].y;
-          if (Math.abs(dx) > 650 || Math.abs(dy) > 650) continue;
-          const dist = Math.hypot(dx, dy) || 1.0;
-          if (dist < 650) {
-            const f = kSq / dist;
+          if (Math.abs(dx) > 520 || Math.abs(dy) > 420) continue;
+          const dist = Math.hypot(dx * 0.85, dy * 1.15) || 1.0;
+          if (dist < 480) {
+            const f = (kSq * 0.85) / dist;
             const fx = (dx / dist) * f;
             const fy = (dy / dist) * f;
             dispX[i] += fx;
@@ -278,18 +283,27 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         }
       }
 
+      // Spring attraction along connected corridors (tighter for degree-1 spurs so tails stay compact)
       for (let e = 0; e < edgePairs.length; e++) {
         const [u, v] = edgePairs[e];
         const dx = posArr[v].x - posArr[u].x;
         const dy = posArr[v].y - posArr[u].y;
         const dist = Math.hypot(dx, dy) || 1.0;
-        const f = (dist * dist) / idealEdgeLen;
+        const targetLen =
+          nodeDegree[u] <= 1 || nodeDegree[v] <= 1 ? idealEdgeLen * 0.78 : idealEdgeLen;
+        const f = (dist * dist) / targetLen;
         const fx = (dx / dist) * f;
         const fy = (dy / dist) * f;
         dispX[u] += fx;
         dispY[u] += fy;
         dispX[v] -= fx;
         dispY[v] -= fy;
+      }
+
+      // Gentle landscape-biased centering gravity eliminates empty voids around disconnected/peripheral spurs
+      for (let i = 0; i < N; i++) {
+        dispX[i] += (cx - posArr[i].x) * 0.014;
+        dispY[i] += (cy - posArr[i].y) * 0.026;
       }
 
       if (enableNodeEdgeRepulsion) {
@@ -322,15 +336,15 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             const diffY = py - (ay + t * aby);
             const dist = Math.hypot(diffX, diffY) || 1.0;
             if (dist < minEdgeDist) {
-              const push = (minEdgeDist - dist) * 1.2;
+              const push = (minEdgeDist - dist) * 1.6;
               const nx = (diffX / dist) * push;
               const ny = (diffY / dist) * push;
               dispX[kIdx] += nx;
               dispY[kIdx] += ny;
-              dispX[u] -= nx * 0.4 * (1 - t);
-              dispY[u] -= ny * 0.4 * (1 - t);
-              dispX[v] -= nx * 0.4 * t;
-              dispY[v] -= ny * 0.4 * t;
+              dispX[u] -= nx * 0.35 * (1 - t);
+              dispY[u] -= ny * 0.35 * (1 - t);
+              dispX[v] -= nx * 0.35 * t;
+              dispY[v] -= ny * 0.35 * t;
             }
           }
         }
@@ -356,7 +370,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             const norm2x = -d2y / len2;
             const norm2y = d2x / len2;
 
-            const pushMag = 12.0;
+            const pushMag = 14.0;
             dispX[u1] += norm2x * pushMag;
             dispY[u1] += norm2y * pushMag;
             dispX[v1] += norm2x * pushMag;
@@ -379,14 +393,17 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       temp -= dt;
     }
 
-    // Generous horizontal & vertical separation so IEEE labels and flow pills never collide
-    const minDx = 128;
-    const minDy = 82;
-    const sepPasses = N > 120 ? 14 : 26;
+    // Width-aware bounding-box separation so busbars, names, voltages, and symbols never overlap
+    const estHalfW = currentBuses.map((_, idx) =>
+      Math.min(54, Math.max(32, 24 + (nodeDegree[idx] || 1) * 4.5))
+    );
+    const minDy = 78;
+    const sepPasses = N > 120 ? 18 : 34;
     for (let pass = 0; pass < sepPasses; pass++) {
       let moved = false;
       for (let i = 0; i < N; i++) {
         for (let j = i + 1; j < N; j++) {
+          const minDx = estHalfW[i] + estHalfW[j] + 44;
           const dx = posArr[j].x - posArr[i].x;
           const dy = posArr[j].y - posArr[i].y;
           const absDx = Math.abs(dx);
@@ -395,13 +412,13 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             moved = true;
             const overlapX = minDx - absDx;
             const overlapY = minDy - absDy;
-            if (overlapX < overlapY) {
-              const pushX = overlapX / 2 + 3;
+            if (overlapX < overlapY * 1.15) {
+              const pushX = overlapX / 2 + 2;
               const sign = dx >= 0 ? 1 : -1;
               posArr[j].x += sign * pushX;
               posArr[i].x -= sign * pushX;
             } else {
-              const pushY = overlapY / 2 + 3;
+              const pushY = overlapY / 2 + 2;
               const sign = dy >= 0 ? 1 : -1;
               posArr[j].y += sign * pushY;
               posArr[i].y -= sign * pushY;
@@ -437,16 +454,19 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       if (p.y > maxY) maxY = p.y;
     });
 
-    const w = maxX - minX + 240;
-    const h = maxY - minY + 240;
+    const padX = 110;
+    const padY = 95;
+    const w = Math.max(120, maxX - minX + padX * 2);
+    const h = Math.max(120, maxY - minY + padY * 2);
     const containerW = containerRef.current?.clientWidth || 1200;
-    const containerH = containerRef.current?.clientHeight || 820;
+    const containerH = containerRef.current?.clientHeight || 740;
 
-    const fitScale = Math.min(containerW / w, containerH / h, 1.25);
-    const newScale = Math.max(0.28, fitScale);
+    // Fit entire network cleanly inside viewport without clipping top/bottom
+    const fitScale = Math.min(containerW / w, containerH / h, 1.35);
+    const newScale = Math.max(0.15, fitScale);
     const newPan = {
-      x: (containerW - w * newScale) / 2 - minX * newScale + 120 * newScale,
-      y: (containerH - h * newScale) / 2 - minY * newScale + 120 * newScale,
+      x: (containerW - (maxX - minX) * newScale) / 2 - minX * newScale,
+      y: (containerH - (maxY - minY) * newScale) / 2 - minY * newScale,
     };
 
     setScale(newScale);
@@ -491,7 +511,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
     const isNewModel = currentModelRef.current !== modelName;
     currentModelRef.current = modelName;
-    const storageKey = `ml4ps_sld_pos_v2_${modelName || 'default'}`;
+    const storageKey = `ml4ps_sld_pos_v3_${modelName || 'default'}`;
 
     const existing = busPositionsRef.current;
     const currentBusList = busesRef.current;
@@ -666,7 +686,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         if (typeof window !== 'undefined' && modelName) {
           try {
             localStorage.setItem(
-              `ml4ps_sld_pos_v2_${modelName}`,
+              `ml4ps_sld_pos_v3_${modelName}`,
               JSON.stringify(busPositionsRef.current)
             );
           } catch {}
@@ -707,14 +727,14 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
   const handleResetLayout = () => {
     if (typeof window !== 'undefined' && modelName) {
-      localStorage.removeItem(`ml4ps_sld_pos_v2_${modelName}`);
+      localStorage.removeItem(`ml4ps_sld_pos_v3_${modelName}`);
     }
     const fresh = computeLayout();
     setBusPositions(fresh);
     busPositionsRef.current = fresh;
     if (typeof window !== 'undefined' && modelName) {
       try {
-        localStorage.setItem(`ml4ps_sld_pos_v2_${modelName}`, JSON.stringify(fresh));
+        localStorage.setItem(`ml4ps_sld_pos_v3_${modelName}`, JSON.stringify(fresh));
       } catch {}
     }
     setTimeout(handleAutoFit, 60);
@@ -826,7 +846,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     const widths: Record<number, number> = {};
     buses.forEach((b) => {
       const deg = degree.get(b.id) || 1;
-      widths[b.id] = Math.min(62, Math.max(38, 28 + deg * 6));
+      widths[b.id] = Math.min(54, Math.max(32, 24 + deg * 4.5));
     });
     return widths;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -860,8 +880,8 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     return result;
   }, [buses, busNeighborsMap, busPositions]);
 
-  // Deterministic parallel lane offsets keyed by canonical sorted line IDs (immutable on trip/reclose)
-  const multiLineOffsets = useMemo(() => {
+  // Deterministic parallel circuit lane offsets and rank fractions (immutable on trip/reclose)
+  const { multiLineOffsets, parallelMeta } = useMemo(() => {
     const corridorMap = new Map<string, number[]>();
     [...lines]
       .sort((a, b) => a.id - b.id)
@@ -873,23 +893,80 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       });
 
     const offsetMap = new Map<number, number>();
+    const metaMap = new Map<number, { idx: number; count: number }>();
     corridorMap.forEach((lineIds) => {
       const count = lineIds.length;
       lineIds.forEach((id, idx) => {
-        offsetMap.set(id, (idx - (count - 1) / 2) * 18);
+        offsetMap.set(id, (idx - (count - 1) / 2) * 14);
+        metaMap.set(id, { idx, count });
       });
     });
-    return offsetMap;
+    return { multiLineOffsets: offsetMap, parallelMeta: metaMap };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canonicalTopologyKey]);
 
   /**
-   * Computes deterministic, busbar-anchored SVG geometry for every branch.
+   * Computes deterministic, busbar-anchored SVG geometry for every branch with
+   * busbar obstacle avoidance and horizontal channel staggering in Orthogonal mode.
    * Depends ONLY on busPositions, viewStyle, and canonical topology — NEVER on breaker state!
    */
   const branchGeometries = useMemo(() => {
     const map = new Map<number, BranchGeometry>();
     const sorted = [...lines].sort((a, b) => a.id - b.id);
+    const allBusEntries = Object.entries(busPositions).map(([idStr, p]) => ({
+      id: Number(idStr),
+      x: p.x,
+      y: p.y,
+      hw: busHalfWidths[Number(idStr)] ?? 36,
+    }));
+
+    // Track occupied horizontal channels so distinct corridors never stack on the same Y
+    const usedHorizChannels: Array<{ y: number; xMin: number; xMax: number }> = [];
+
+    const resolveClearMidY = (
+      candidateY: number,
+      xA: number,
+      xB: number,
+      busA: number,
+      busB: number
+    ): number => {
+      const xMin = Math.min(xA, xB);
+      const xMax = Math.max(xA, xB);
+      const isBlocked = (yVal: number): boolean => {
+        for (const b of allBusEntries) {
+          if (b.id === busA || b.id === busB) continue;
+          if (b.x + b.hw + 14 >= xMin && b.x - b.hw - 14 <= xMax && Math.abs(b.y - yVal) < 28) {
+            return true;
+          }
+        }
+        for (const ch of usedHorizChannels) {
+          if (ch.xMax + 8 >= xMin && ch.xMin - 8 <= xMax && Math.abs(ch.y - yVal) < 11) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      let bestY = candidateY;
+      if (isBlocked(bestY)) {
+        for (let step = 1; step <= 8; step++) {
+          const up = candidateY - step * 13;
+          if (!isBlocked(up)) {
+            bestY = up;
+            break;
+          }
+          const down = candidateY + step * 13;
+          if (!isBlocked(down)) {
+            bestY = down;
+            break;
+          }
+        }
+      }
+      if (xMax - xMin > 12) {
+        usedHorizChannels.push({ y: bestY, xMin, xMax });
+      }
+      return bestY;
+    };
 
     // Pre-assign clean horizontal pin X slots on top/bottom faces for orthogonal routing
     const pinSlotX = new Map<string, number>();
@@ -913,7 +990,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         const busId = Number(sideKey.split('_')[0]);
         const bPos = busPositions[busId];
         if (!bPos) return;
-        const halfW = (busHalfWidths[busId] ?? 40) - 8;
+        const halfW = (busHalfWidths[busId] ?? 36) - 6;
         entries.sort((a, b) => a.otherX - b.otherX || a.lineId - b.lineId);
         const count = entries.length;
         entries.forEach((entry, idx) => {
@@ -930,8 +1007,11 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
       const canonicalFlip = line.from_bus > line.to_bus ? -1 : 1;
       const laneOffset = (multiLineOffsets.get(line.id) || 0) * canonicalFlip;
-      const halfWA = busHalfWidths[line.from_bus] ?? 40;
-      const halfWB = busHalfWidths[line.to_bus] ?? 40;
+      const pMeta = parallelMeta.get(line.id) || { idx: 0, count: 1 };
+      // Stagger parallel circuit pills along the branch so adjacent circuits never overlap badges
+      const anchorFrac = pMeta.count > 1 ? (pMeta.idx + 1) / (pMeta.count + 1) : 0.5;
+      const halfWA = busHalfWidths[line.from_bus] ?? 36;
+      const halfWB = busHalfWidths[line.to_bus] ?? 36;
 
       if (viewStyle === 'orthogonal') {
         const xA = pinSlotX.get(`${line.id}_${line.from_bus}`) ?? rawPosA.x;
@@ -939,12 +1019,11 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         const yA = rawPosB.y >= rawPosA.y ? rawPosA.y + 3.5 : rawPosA.y - 3.5;
         const yB = rawPosA.y >= rawPosB.y ? rawPosB.y + 3.5 : rawPosB.y - 3.5;
 
-        // Deterministic bend Y with fixed lane separation for parallel tracks
-        const rawMidY = (yA + yB) / 2;
-        const midY =
+        const rawMidY =
           Math.abs(rawPosA.y - rawPosB.y) < 18
-            ? rawPosA.y + (laneOffset !== 0 ? laneOffset * 1.6 : -34)
-            : rawMidY + laneOffset * 0.65;
+            ? rawPosA.y + (laneOffset !== 0 ? laneOffset * 1.4 : -28)
+            : (yA + yB) / 2 + laneOffset * 0.55;
+        const midY = resolveClearMidY(rawMidY, xA, xB, line.from_bus, line.to_bus);
 
         const pathData = `M ${xA} ${yA} L ${xA} ${midY} L ${xB} ${midY} L ${xB} ${yB}`;
         const reversePathData = `M ${xB} ${yB} L ${xB} ${midY} L ${xA} ${midY} L ${xA} ${yA}`;
@@ -953,12 +1032,15 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         const seg3 = Math.abs(yB - midY);
         const pixelLength = seg1 + seg2 + seg3;
 
-        // Place breaker/badge on the longest straight segment (always crisp 0° or 90°)
-        let anchorX = (xA + xB) / 2;
+        // Place breaker & MW badge on the longest clear straight segment
+        let anchorX = xA + (xB - xA) * anchorFrac;
         let anchorY = midY;
-        if (seg2 < 46 && seg1 >= seg2) {
+        if (seg2 < 52 && seg1 >= seg3 && seg1 >= seg2) {
           anchorX = xA;
-          anchorY = (yA + midY) / 2;
+          anchorY = yA + (midY - yA) * anchorFrac;
+        } else if (seg2 < 52 && seg3 > seg1) {
+          anchorX = xB;
+          anchorY = midY + (yB - midY) * anchorFrac;
         }
 
         map.set(line.id, {
@@ -978,11 +1060,17 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         const normX = -cdy / cLen;
 
         const attachA = {
-          x: Math.max(rawPosA.x - halfWA + 4, Math.min(rawPosA.x + halfWA - 4, rawPosA.x + normX * laneOffset)),
+          x: Math.max(
+            rawPosA.x - halfWA + 4,
+            Math.min(rawPosA.x + halfWA - 4, rawPosA.x + normX * laneOffset)
+          ),
           y: rawPosA.y + (cdy >= 0 ? 3.5 : -3.5),
         };
         const attachB = {
-          x: Math.max(rawPosB.x - halfWB + 4, Math.min(rawPosB.x + halfWB - 4, rawPosB.x + normX * laneOffset)),
+          x: Math.max(
+            rawPosB.x - halfWB + 4,
+            Math.min(rawPosB.x + halfWB - 4, rawPosB.x + normX * laneOffset)
+          ),
           y: rawPosB.y + (cdy >= 0 ? -3.5 : 3.5),
         };
 
@@ -998,8 +1086,8 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         map.set(line.id, {
           pathData: `M ${posA.x} ${posA.y} L ${posB.x} ${posB.y}`,
           reversePathData: `M ${posB.x} ${posB.y} L ${posA.x} ${posA.y}`,
-          anchorX: (posA.x + posB.x) / 2,
-          anchorY: (posA.y + posB.y) / 2,
+          anchorX: posA.x + dx * anchorFrac,
+          anchorY: posA.y + dy * anchorFrac,
           badgeAngleDeg: angleDeg,
           textFlipped,
           pixelLength,
@@ -1008,7 +1096,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     });
 
     return map;
-  }, [lines, busPositions, viewStyle, busHalfWidths, multiLineOffsets]);
+  }, [lines, busPositions, viewStyle, busHalfWidths, multiLineOffsets, parallelMeta]);
 
   return (
     <div className="space-y-3 max-w-7xl mx-auto py-1">
@@ -1380,25 +1468,25 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                         </g>
                       )}
 
-                      {/* Explicit MW / OPEN telemetry pill positioned cleanly beside the breaker */}
-                      {showFlowLabels && geom.pixelLength >= 68 && (
-                        <g transform={geom.textFlipped ? 'translate(0, -14) rotate(180)' : 'translate(0, -14)'}>
+                      {/* Compact MW / OPEN telemetry pill positioned cleanly beside the breaker */}
+                      {showFlowLabels && geom.pixelLength >= 80 && (
+                        <g transform={geom.textFlipped ? 'translate(0, -12) rotate(180)' : 'translate(0, -12)'}>
                           <rect
-                            x="-26"
-                            y="-7.5"
-                            width="52"
-                            height="14"
-                            rx="3"
+                            x="-22"
+                            y="-6.5"
+                            width="44"
+                            height="12.5"
+                            rx="2.5"
                             fill="#ffffff"
                             fillOpacity="0.96"
                             stroke={isTripped ? '#fca5a5' : isOverload ? '#fca5a5' : '#cbd5e1'}
-                            strokeWidth="1"
+                            strokeWidth="0.9"
                           />
                           <text
                             x="0"
-                            y="2.5"
+                            y="2.2"
                             textAnchor="middle"
-                            fontSize="8.5"
+                            fontSize="7.5"
                             fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                             fontWeight="800"
                             fill={
@@ -1590,15 +1678,18 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                       className={isDragging ? 'filter drop-shadow-md' : 'group-hover:filter drop-shadow-xs'}
                     />
 
-                    {/* Bus Substation Name */}
+                    {/* Bus Substation Name (with crisp white halo so nearby lines never obscure text) */}
                     <text
                       x="0"
                       y="-9"
                       textAnchor="middle"
-                      fontSize="10"
+                      fontSize="9.5"
                       fontFamily="system-ui, -apple-system, sans-serif"
                       fontWeight="800"
                       fill={isSelected ? '#500b50' : '#0f172a'}
+                      stroke="#ffffff"
+                      strokeWidth="3.2"
+                      paintOrder="stroke"
                     >
                       {bus.name}
                     </text>
@@ -1608,7 +1699,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                       x="0"
                       y="16"
                       textAnchor="middle"
-                      fontSize="8.5"
+                      fontSize="8"
                       fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                       fontWeight="800"
                       fill={
@@ -1620,6 +1711,9 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                           ? '#b45309'
                           : '#1d4f91'
                       }
+                      stroke="#ffffff"
+                      strokeWidth="3"
+                      paintOrder="stroke"
                     >
                       {isIsolated ? 'ISOLATED' : `${vVal.toFixed(3)}∠${vaVal.toFixed(1)}°`}
                     </text>

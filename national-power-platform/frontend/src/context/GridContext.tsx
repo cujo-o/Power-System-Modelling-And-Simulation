@@ -603,19 +603,33 @@ export const GridProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     let rawRow = rawRowsRef.current.get(model.id) || rawRowsRef.current.get(model.name);
-    if (!rawRow) {
+    const hasPayload = (r?: Record<string, unknown>) =>
+      Boolean(
+        r &&
+          typeof (r.network_payload ?? r.payload ?? r.net_json ?? r.topology_json ?? r.data) ===
+            'string' &&
+          String(r.network_payload ?? r.payload ?? r.net_json ?? r.topology_json ?? r.data).length >
+            0
+      );
+
+    if (!hasPayload(rawRow)) {
       const localList = readLocalCustomModels();
-      rawRow = localList.find((x) => x.id === model.id || x.name === model.name);
+      const localMatch = localList.find((x) => x.id === model.id || x.name === model.name);
+      if (localMatch) rawRow = { ...(rawRow || {}), ...localMatch };
     }
 
-    if (!rawRow && supabase) {
+    if (!hasPayload(rawRow) && supabase) {
       try {
         const { data: byName } = await supabase
           .from('grid_models')
           .select('*')
           .eq('name', model.name)
           .maybeSingle();
-        if (byName) rawRow = byName as Record<string, unknown>;
+        if (byName) {
+          rawRow = { ...(rawRow || {}), ...(byName as Record<string, unknown>) };
+          rawRowsRef.current.set(model.id, rawRow);
+          rawRowsRef.current.set(model.name, rawRow);
+        }
       } catch {}
     }
 
@@ -724,11 +738,11 @@ export const GridProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     [hydrateOnce]
   );
 
-  /** Merges registered models from Supabase, the active backend, and localStorage cache. */
+  /** Merges registered models from Supabase (lightweight metadata), the active backend, and localStorage cache. */
   const fetchModels = useCallback(async () => {
     setModelsLoading(true);
     const mergedByName = new Map<string, GridModelMeta>();
-    const rawMap = new Map<string, Record<string, unknown>>();
+    const rawMap = new Map<string, Record<string, unknown>>(rawRowsRef.current);
 
     const addRow = (row: unknown) => {
       if (!row || typeof row !== 'object') return;
@@ -746,22 +760,39 @@ export const GridProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       rawMap.set(meta.name, { ...(rawMap.get(meta.name) || {}), ...rec });
     };
 
-    if (supabase) {
+    // Query Supabase metadata (omitting bulky network_payload) and backend /api/models in parallel
+    const sbPromise = (async () => {
+      if (!supabase) return;
       try {
-        const { data, error } = await supabase.from('grid_models').select('*');
-        if (!error && Array.isArray(data)) data.forEach(addRow);
+        const { data, error } = await supabase
+          .from('grid_models')
+          .select(
+            'id,name,format,platform,domain,voltage_level,buses,branches,total_installed_mw,total_demand_mw,converged,is_default,created_at'
+          );
+        if (!error && Array.isArray(data)) {
+          data.forEach(addRow);
+          return;
+        }
+        // Fallback if schema column names differ
+        const fallback = await supabase.from('grid_models').select('*');
+        if (!fallback.error && Array.isArray(fallback.data)) {
+          fallback.data.forEach(addRow);
+        }
       } catch {}
-    }
+    })();
 
-    try {
-      const res = await fetchWithTimeout(`${API_BASE}/api/models`, {}, 12_000);
-      if (res.ok) {
-        const json = await res.json();
-        const list = Array.isArray(json) ? json : json.models || json.data || [];
-        if (Array.isArray(list)) list.forEach(addRow);
-      }
-    } catch {}
+    const backendPromise = (async () => {
+      try {
+        const res = await fetchWithTimeout(`${API_BASE}/api/models`, {}, 12_000);
+        if (res.ok) {
+          const json = await res.json();
+          const list = Array.isArray(json) ? json : json.models || json.data || [];
+          if (Array.isArray(list)) list.forEach(addRow);
+        }
+      } catch {}
+    })();
 
+    await Promise.allSettled([sbPromise, backendPromise]);
     readLocalCustomModels().forEach(addRow);
 
     rawRowsRef.current = rawMap;
@@ -791,7 +822,7 @@ export const GridProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       activeModelRef.current = activeEntry;
       setModels(retrieved);
       setActiveModel(activeEntry);
-    } else {
+    } else if (modelsRef.current.length === 0) {
       modelsRef.current = [];
       activeModelRef.current = null;
       setModels([]);
