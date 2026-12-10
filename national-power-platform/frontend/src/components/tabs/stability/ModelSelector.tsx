@@ -170,9 +170,30 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {filteredModels.map((m) => {
             const isCurrent = m.is_active || m.name === activeModelName;
-            const isDynamicModel =
-              m.name.toLowerCase().includes('dynamic') ||
-              (m.domain || '').toLowerCase().includes('dynamic');
+            const domainLower = (m.domain || '').toLowerCase();
+            const hasStatic = domainLower.includes('static') || domainLower.includes('steady');
+            const hasDynamic =
+              domainLower.includes('dynamic') ||
+              domainLower.includes('transient') ||
+              m.name.toLowerCase().includes('dynamic');
+
+            const domainBadgeLabel =
+              domainFilter === 'Static'
+                ? 'Static'
+                : domainFilter === 'Dynamic'
+                ? 'Dynamic'
+                : hasStatic && hasDynamic
+                ? 'Static & Dynamic'
+                : hasDynamic
+                ? 'Dynamic'
+                : 'Static';
+
+            const domainBadgeClass =
+              domainBadgeLabel === 'Dynamic'
+                ? 'bg-amber-100 text-amber-900'
+                : domainBadgeLabel === 'Static & Dynamic'
+                ? 'bg-indigo-50 text-indigo-800 border border-indigo-200/70'
+                : 'bg-blue-50 text-blue-800';
 
             return (
               <div
@@ -193,13 +214,9 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                         {m.platform}
                       </span>
                       <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded ${
-                          isDynamicModel
-                            ? 'bg-amber-100 text-amber-900'
-                            : 'bg-blue-50 text-blue-800'
-                        }`}
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded ${domainBadgeClass}`}
                       >
-                        {isDynamicModel ? 'Dynamic' : 'Static'}
+                        {domainBadgeLabel}
                       </span>
                     </div>
 

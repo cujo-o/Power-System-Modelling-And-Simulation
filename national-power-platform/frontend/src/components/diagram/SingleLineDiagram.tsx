@@ -764,6 +764,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   } | null>(null);
   const [showFlowLabels, setShowFlowLabels] = useState<boolean>(true);
   const [voltageFilter, setVoltageFilter] = useState<number | 'ALL'>('ALL');
+  const [selectedRegion, setSelectedRegion] = useState<{ model: string; id: string } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [hoveredLineId, setHoveredLineId] = useState<number | null>(null);
 
@@ -821,6 +822,145 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     return map;
   }, [buses]);
 
+  // Regional catchment / island partitions for isolated region focus on large or multi-island grids
+  const focusRegions = useMemo(() => {
+    if (buses.length <= 80) return [];
+    const adjIds = new Map<number, number[]>();
+    buses.forEach((b) => adjIds.set(b.id, []));
+    lines.forEach((l) => {
+      adjIds.get(l.from_bus)?.push(l.to_bus);
+      adjIds.get(l.to_bus)?.push(l.from_bus);
+    });
+
+    // 1. Disconnected multi-island grids -> partition by connected components
+    const visited = new Set<number>();
+    const comps: number[][] = [];
+    for (const b of buses) {
+      if (visited.has(b.id)) continue;
+      const comp: number[] = [];
+      const q = [b.id];
+      visited.add(b.id);
+      while (q.length > 0) {
+        const curr = q.shift()!;
+        comp.push(curr);
+        for (const nbr of adjIds.get(curr) || []) {
+          if (!visited.has(nbr)) {
+            visited.add(nbr);
+            q.push(nbr);
+          }
+        }
+      }
+      comps.push(comp);
+    }
+
+    if (comps.filter((c) => c.length >= 2).length > 1) {
+      return comps
+        .filter((c) => c.length >= 2)
+        .sort((a, b) => b.length - a.length)
+        .map((c) => {
+          const hubId = c.reduce((best, id) =>
+            (adjIds.get(id)?.length || 0) > (adjIds.get(best)?.length || 0) ? id : best
+          );
+          const hub = busById.get(hubId);
+          return {
+            id: `comp-${hubId}`,
+            name: hub?.name || `Bus #${hubId}`,
+            label: `${hub?.name || `Bus #${hubId}`} (${Math.round(hub?.vn_kv || 132)} kV • ${c.length})`,
+            busIds: c,
+            busIdSet: new Set(c),
+          };
+        });
+    }
+
+    // 2. Unified multi-voltage grids (e.g. 330/132 kV) -> multi-source BFS HV catchment per 330 kV hub
+    const maxKv = Math.max(...buses.map((b) => Math.round(b.vn_kv || 330)));
+    const hvBuses = buses.filter((b) => Math.round(b.vn_kv || 330) >= maxKv * 0.8);
+    const lvBuses = buses.filter((b) => Math.round(b.vn_kv || 330) < maxKv * 0.8);
+
+    if (hvBuses.length >= 4 && lvBuses.length >= 8) {
+      const ownerHv = new Map<number, number>();
+      const dist = new Map<number, number>();
+      const queue: number[] = [];
+
+      hvBuses.forEach((hb) => {
+        ownerHv.set(hb.id, hb.id);
+        dist.set(hb.id, 0);
+        queue.push(hb.id);
+      });
+
+      let head = 0;
+      while (head < queue.length) {
+        const curr = queue[head++];
+        const currDist = dist.get(curr) ?? 0;
+        const currOwner = ownerHv.get(curr)!;
+        for (const nbr of adjIds.get(curr) || []) {
+          if (!dist.has(nbr)) {
+            dist.set(nbr, currDist + 1);
+            ownerHv.set(nbr, currOwner);
+            queue.push(nbr);
+          }
+        }
+      }
+
+      const groups = new Map<number, number[]>();
+      buses.forEach((b) => {
+        const owner = ownerHv.get(b.id);
+        if (owner === undefined) return;
+        if (!groups.has(owner)) groups.set(owner, []);
+        groups.get(owner)!.push(b.id);
+      });
+
+      return Array.from(groups.entries())
+        .filter(([, ids]) => ids.length >= 2)
+        .map(([hubId, ids]) => {
+          const hub = busById.get(hubId);
+          const hubName = hub?.name || `Bus #${hubId}`;
+          return {
+            id: `hub-${hubId}`,
+            name: `${hubName} Area`,
+            label: `${hubName} Area (${ids.length} buses)`,
+            busIds: ids,
+            busIdSet: new Set(ids),
+          };
+        })
+        .sort((a, b) => b.busIds.length - a.busIds.length || a.name.localeCompare(b.name));
+    }
+
+    // 3. Large single-voltage grid -> high-degree hub 2-hop neighborhoods
+    const candidates = buses.filter((b) => (adjIds.get(b.id)?.length || 0) >= 4);
+    return candidates
+      .map((hub) => {
+        const hood = new Set<number>([hub.id]);
+        (adjIds.get(hub.id) || []).forEach((n1) => {
+          hood.add(n1);
+          (adjIds.get(n1) || []).forEach((n2) => hood.add(n2));
+        });
+        const ids = Array.from(hood);
+        return {
+          id: `hub-${hub.id}`,
+          name: `${hub.name} Area`,
+          label: `${hub.name} Area (${ids.length} buses)`,
+          busIds: ids,
+          busIdSet: hood,
+        };
+      })
+      .sort((a, b) => b.busIds.length - a.busIds.length)
+      .slice(0, 18);
+  }, [buses, lines, busById]);
+
+  const activeRegion = useMemo(
+    () =>
+      !selectedRegion || selectedRegion.model !== modelName
+        ? null
+        : focusRegions.find((r) => r.id === selectedRegion.id) ?? null,
+    [selectedRegion, modelName, focusRegions]
+  );
+
+  const regionScopedBuses = useMemo(() => {
+    if (!activeRegion) return buses;
+    return buses.filter((b) => activeRegion.busIdSet.has(b.id));
+  }, [buses, activeRegion]);
+
   // Distinct nominal voltage classes for multi-voltage filtering (e.g. 330 kV vs 132 kV)
   const voltageClasses = useMemo(() => {
     const counts = new Map<number, number>();
@@ -833,15 +973,26 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
       .sort((a, b) => b.kv - a.kv);
   }, [buses]);
 
+  const regionVoltageCountMap = useMemo(() => {
+    const counts = new Map<number, number>();
+    regionScopedBuses.forEach((b) => {
+      const kv = Math.round(b.vn_kv || 330);
+      counts.set(kv, (counts.get(kv) || 0) + 1);
+    });
+    return counts;
+  }, [regionScopedBuses]);
+
   const effectiveVoltageFilter: number | 'ALL' =
     voltageFilter !== 'ALL' && voltageClasses.some((vc) => vc.kv === voltageFilter)
       ? voltageFilter
       : 'ALL';
 
   const visibleBuses = useMemo(() => {
-    if (effectiveVoltageFilter === 'ALL') return buses;
-    return buses.filter((b) => Math.round(b.vn_kv || 330) === effectiveVoltageFilter);
-  }, [buses, effectiveVoltageFilter]);
+    if (effectiveVoltageFilter === 'ALL') return regionScopedBuses;
+    return regionScopedBuses.filter(
+      (b) => Math.round(b.vn_kv || 330) === effectiveVoltageFilter
+    );
+  }, [regionScopedBuses, effectiveVoltageFilter]);
 
   const visibleBusIdSet = useMemo(
     () => new Set(visibleBuses.map((b) => b.id)),
@@ -849,16 +1000,18 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   );
 
   const visibleLines = useMemo(() => {
-    if (effectiveVoltageFilter === 'ALL') return lines;
+    if (!activeRegion && effectiveVoltageFilter === 'ALL') return lines;
     return lines.filter(
       (l) => visibleBusIdSet.has(l.from_bus) && visibleBusIdSet.has(l.to_bus)
     );
-  }, [lines, effectiveVoltageFilter, visibleBusIdSet]);
+  }, [lines, activeRegion, effectiveVoltageFilter, visibleBusIdSet]);
 
   const txCount = useMemo(
-    () => lines.filter((l) => l.is_transformer).length,
-    [lines]
+    () => visibleLines.filter((l) => l.is_transformer).length,
+    [visibleLines]
   );
+
+  const isFiltered = activeRegion !== null || effectiveVoltageFilter !== 'ALL';
 
   const computeLayout = useCallback((): Record<number, Point> => {
     return computeGridLayout(busesRef.current, linesRef.current);
@@ -905,12 +1058,12 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   }, []);
 
   const handleAutoFit = useCallback(() => {
-    if (effectiveVoltageFilter === 'ALL') {
+    if (!isFiltered) {
       fitBusIds();
     } else {
       fitBusIds(visibleBuses.map((b) => b.id));
     }
-  }, [effectiveVoltageFilter, visibleBuses, fitBusIds]);
+  }, [isFiltered, visibleBuses, fitBusIds]);
 
   /** Zooms smoothly around the center of the viewport canvas. */
   const zoomByFactor = useCallback((factor: number) => {
@@ -1174,11 +1327,20 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         localStorage.setItem(`ml4ps_sld_pos_v4_${modelName}`, JSON.stringify(fresh));
       } catch {}
     }
-    setTimeout(() => fitBusIds(), 60);
+    setTimeout(() => {
+      if (isFiltered) {
+        fitBusIds(visibleBuses.map((b) => b.id));
+      } else {
+        fitBusIds();
+      }
+    }, 60);
   };
 
   const handleSearchSelect = (busId: number) => {
     const bus = busById.get(busId);
+    if (activeRegion && !activeRegion.busIdSet.has(busId)) {
+      setSelectedRegion(null);
+    }
     if (
       bus &&
       effectiveVoltageFilter !== 'ALL' &&
@@ -1550,88 +1712,6 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     return map;
   }, [lines, busPositions, viewStyle, busHalfWidths, multiLineOffsets, parallelMeta]);
 
-  // Regional hub / island quick-jump targets for large or multi-island grids
-  const focusRegions = useMemo(() => {
-    if (buses.length <= 80) return [];
-    const adjIds = new Map<number, number[]>();
-    const txHubSet = new Set<number>();
-    buses.forEach((b) => adjIds.set(b.id, []));
-    lines.forEach((l) => {
-      adjIds.get(l.from_bus)?.push(l.to_bus);
-      adjIds.get(l.to_bus)?.push(l.from_bus);
-      if (l.is_transformer) {
-        const bF = busById.get(l.from_bus);
-        const bT = busById.get(l.to_bus);
-        if ((bF?.vn_kv ?? 0) >= (bT?.vn_kv ?? 0)) txHubSet.add(l.from_bus);
-        else txHubSet.add(l.to_bus);
-      }
-    });
-
-    // Check connected components first
-    const visited = new Set<number>();
-    const comps: number[][] = [];
-    for (const b of buses) {
-      if (visited.has(b.id)) continue;
-      const comp: number[] = [];
-      const q = [b.id];
-      visited.add(b.id);
-      while (q.length > 0) {
-        const curr = q.shift()!;
-        comp.push(curr);
-        for (const nbr of adjIds.get(curr) || []) {
-          if (!visited.has(nbr)) {
-            visited.add(nbr);
-            q.push(nbr);
-          }
-        }
-      }
-      comps.push(comp);
-    }
-
-    if (comps.filter((c) => c.length >= 2).length > 1) {
-      return comps
-        .filter((c) => c.length >= 2)
-        .sort((a, b) => b.length - a.length)
-        .slice(0, 16)
-        .map((c) => {
-          const hubId = c.reduce((best, id) =>
-            (adjIds.get(id)?.length || 0) > (adjIds.get(best)?.length || 0) ? id : best
-          );
-          const hub = busById.get(hubId);
-          return {
-            id: `comp-${hubId}`,
-            label: `${hub?.name || `Bus #${hubId}`} (${Math.round(hub?.vn_kv || 132)} kV • ${c.length})`,
-            busIds: c,
-          };
-        });
-    }
-
-    // Single connected large grid -> top HV transformer / high-degree regional hubs (2-hop neighborhood)
-    const maxKv = Math.max(...buses.map((b) => Math.round(b.vn_kv || 330)));
-    const candidates = buses.filter(
-      (b) =>
-        txHubSet.has(b.id) ||
-        (Math.round(b.vn_kv || 330) >= maxKv * 0.8 && (adjIds.get(b.id)?.length || 0) >= 4)
-    );
-
-    const regions = candidates.map((hub) => {
-      const hood = new Set<number>([hub.id]);
-      const hop1 = adjIds.get(hub.id) || [];
-      hop1.forEach((n1) => {
-        hood.add(n1);
-        (adjIds.get(n1) || []).forEach((n2) => hood.add(n2));
-      });
-      return {
-        id: `hub-${hub.id}`,
-        label: `${hub.name} Area (${hood.size} buses)`,
-        busIds: Array.from(hood),
-      };
-    });
-
-    regions.sort((a, b) => b.busIds.length - a.busIds.length);
-    return regions.slice(0, 18);
-  }, [buses, lines, busById]);
-
   const showDetailedBadges = showFlowLabels && scale >= 0.32;
   const showBusSubLabels = scale >= 0.22;
   const maxGridKv = voltageClasses[0]?.kv ?? 330;
@@ -1644,10 +1724,9 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-xs text-slate-600 font-semibold">
               {modelName} • {visibleBuses.length}
-              {effectiveVoltageFilter !== 'ALL' ? `/${buses.length}` : ''} Substations •{' '}
-              {visibleLines.length}
-              {effectiveVoltageFilter !== 'ALL' ? `/${lines.length}` : ''} Branches
-              {txCount > 0 && effectiveVoltageFilter === 'ALL' ? ` (${txCount} Tx)` : ''}
+              {isFiltered ? `/${buses.length}` : ''} Substations • {visibleLines.length}
+              {isFiltered ? `/${lines.length}` : ''} Branches
+              {txCount > 0 ? ` (${txCount} Tx)` : ''}
             </p>
 
             {/* Voltage-Level Filter Pills (shown for multi-voltage 330/132 kV networks) */}
@@ -1656,7 +1735,8 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                 <button
                   onClick={() => {
                     setVoltageFilter('ALL');
-                    setTimeout(() => fitBusIds(), 20);
+                    const ids = activeRegion ? activeRegion.busIds : undefined;
+                    setTimeout(() => fitBusIds(ids), 20);
                   }}
                   className={`px-2 py-0.5 rounded-md transition ${
                     effectiveVoltageFilter === 'ALL'
@@ -1664,60 +1744,82 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  All ({buses.length})
+                  All ({regionScopedBuses.length})
                 </button>
-                {voltageClasses.map((vc) => (
-                  <button
-                    key={vc.kv}
-                    onClick={() => {
-                      setVoltageFilter(vc.kv);
-                      const ids = buses
-                        .filter((b) => Math.round(b.vn_kv || 330) === vc.kv)
-                        .map((b) => b.id);
-                      setTimeout(() => fitBusIds(ids), 20);
-                    }}
-                    className={`px-2 py-0.5 rounded-md transition ${
-                      effectiveVoltageFilter === vc.kv
-                        ? 'bg-[#500b50] text-white shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {vc.kv} kV ({vc.count})
-                  </button>
-                ))}
+                {voltageClasses.map((vc) => {
+                  const scopedCount = regionVoltageCountMap.get(vc.kv) ?? 0;
+                  return (
+                    <button
+                      key={vc.kv}
+                      onClick={() => {
+                        setVoltageFilter(vc.kv);
+                        const ids = regionScopedBuses
+                          .filter((b) => Math.round(b.vn_kv || 330) === vc.kv)
+                          .map((b) => b.id);
+                        setTimeout(() => fitBusIds(ids), 20);
+                      }}
+                      className={`px-2 py-0.5 rounded-md transition ${
+                        effectiveVoltageFilter === vc.kv
+                          ? 'bg-[#500b50] text-white shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {vc.kv} kV ({scopedCount})
+                    </button>
+                  );
+                })}
               </div>
             )}
 
-            {/* Regional Hub Quick-Jump for Large / Multi-Island Grids */}
+            {/* Regional Isolation Filter for Large / Multi-Island Grids */}
             {focusRegions.length > 0 && (
-              <select
-                aria-label="Focus Regional Hub"
-                defaultValue=""
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (!val) return;
-                  if (val === '__ALL__') {
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="Focus Region Filter"
+                  value={activeRegion ? activeRegion.id : 'ALL'}
+                  onChange={(e) => {
+                    const val = e.target.value;
                     setVoltageFilter('ALL');
-                    setTimeout(() => fitBusIds(), 20);
-                  } else {
-                    const target = focusRegions.find((r) => r.id === val);
-                    if (target) {
-                      setVoltageFilter('ALL');
-                      setTimeout(() => fitBusIds(target.busIds, 1.05), 20);
+                    if (val === 'ALL') {
+                      setSelectedRegion(null);
+                      setTimeout(() => fitBusIds(), 20);
+                    } else {
+                      const target = focusRegions.find((r) => r.id === val);
+                      if (target) {
+                        setSelectedRegion({ model: modelName, id: target.id });
+                        setTimeout(() => fitBusIds(target.busIds, 1.2), 20);
+                      }
                     }
-                  }
-                  e.target.value = '';
-                }}
-                className="px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#500b50]"
-              >
-                <option value="">Focus Region...</option>
-                <option value="__ALL__">Full Grid Overview</option>
-                {focusRegions.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
+                  }}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border focus:outline-none focus:border-[#500b50] ${
+                    activeRegion
+                      ? 'bg-purple-50 border-purple-300 text-[#500b50]'
+                      : 'bg-white border-slate-300 text-slate-700'
+                  }`}
+                >
+                  <option value="ALL">Focus Region: All ({buses.length})</option>
+                  {focusRegions.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+
+                {activeRegion && (
+                  <button
+                    onClick={() => {
+                      setSelectedRegion(null);
+                      setVoltageFilter('ALL');
+                      setTimeout(() => fitBusIds(), 20);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-purple-200 bg-purple-50 hover:bg-purple-100 text-[#500b50] text-[11px] font-bold transition"
+                    title="Show all substations across the full grid"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>Full Grid</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
