@@ -351,6 +351,12 @@ def extract_model_metadata(
         else:
             total_mw += 500.0 * len(net.ext_grid)
 
+    if hasattr(net, "sgen") and len(net.sgen) > 0:
+        if "max_p_mw" in net.sgen and net.sgen["max_p_mw"].notna().any():
+            total_mw += float(net.sgen["max_p_mw"].dropna().sum())
+        elif "p_mw" in net.sgen:
+            total_mw += float(net.sgen["p_mw"].dropna().sum())
+
     total_demand = 0.0
     if hasattr(net, "load") and "p_mw" in net.load and len(net.load) > 0:
         total_demand = float(net.load["p_mw"].dropna().sum())
@@ -358,6 +364,7 @@ def extract_model_metadata(
     bus_count = len(net.bus) if hasattr(net, "bus") else 0
     line_count = len(net.line) if hasattr(net, "line") else 0
     trafo_count = len(net.trafo) if hasattr(net, "trafo") else 0
+    imp_count = len(net.impedance) if hasattr(net, "impedance") else 0
 
     resolved_voltage = voltage_level
     if not resolved_voltage:
@@ -382,7 +389,7 @@ def extract_model_metadata(
         "platform": platform,
         "domain": resolved_domain,
         "buses": bus_count,
-        "branches": line_count + trafo_count,
+        "branches": line_count + trafo_count + imp_count,
         "total_installed_mw": 0.0 if pd.isna(total_mw) else round(total_mw, 1),
         "total_demand_mw": 0.0 if pd.isna(total_demand) else round(total_demand, 1),
         "is_active": True,

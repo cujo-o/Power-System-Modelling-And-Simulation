@@ -80,6 +80,22 @@ def _compute_electrical_distances(net: pp.pandapowerNet, fault_bus_id: int) -> D
             else:
                 graph.add_edge(u, v, weight=x_pu)
 
+    if hasattr(net, "impedance") and len(net.impedance) > 0:
+        for _, row in net.impedance.iterrows():
+            if not bool(row.get("in_service", True)):
+                continue
+            u = int(row["from_bus"])
+            v = int(row["to_bus"])
+            sn_mva = max(10.0, clean_float(row.get("sn_mva"), 150.0))
+            xft = max(1e-3, abs(clean_float(row.get("xft_pu"), 0.12)))
+            x_pu = max(0.005, xft * (100.0 / sn_mva))
+
+            if graph.has_edge(u, v):
+                existing = graph[u][v]["weight"]
+                graph[u][v]["weight"] = (existing * x_pu) / (existing + x_pu)
+            else:
+                graph.add_edge(u, v, weight=x_pu)
+
     if fault_bus_id not in graph:
         return {}
 

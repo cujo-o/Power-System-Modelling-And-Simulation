@@ -7,7 +7,12 @@ import networkx as nx
 import pandapower as pp
 
 from models.schemas import PowerFlowVariables
-from services.power_flow import clean_float, compute_trafo_id_offset, solve_power_flow
+from services.power_flow import (
+    clean_float,
+    compute_impedance_id_offset,
+    compute_trafo_id_offset,
+    solve_power_flow,
+)
 
 
 def run_cascading_simulation(
@@ -58,6 +63,7 @@ def run_cascading_simulation(
     )
 
     trafo_offset = compute_trafo_id_offset(base_net)
+    imp_offset = compute_impedance_id_offset(base_net)
 
     def _branch_name(branch_id: int) -> str:
         if branch_id in base_net.line.index:
@@ -65,6 +71,16 @@ def run_cascading_simulation(
         raw_tid = branch_id - trafo_offset
         if hasattr(base_net, "trafo") and raw_tid in base_net.trafo.index:
             return str(base_net.trafo.at[raw_tid, "name"])
+        raw_iid = branch_id - imp_offset
+        if hasattr(base_net, "impedance") and raw_iid in base_net.impedance.index:
+            raw_name = str(base_net.impedance.at[raw_iid, "name"] or "").strip()
+            if raw_name and raw_name.lower() != "nan":
+                return raw_name
+            u = int(base_net.impedance.at[raw_iid, "from_bus"])
+            v = int(base_net.impedance.at[raw_iid, "to_bus"])
+            u_name = str(base_net.bus.at[u, "name"]) if u in base_net.bus.index else f"Bus #{u}"
+            v_name = str(base_net.bus.at[v, "name"]) if v in base_net.bus.index else f"Bus #{v}"
+            return f"{u_name} - {v_name} (Tx)"
         return f"Branch #{branch_id}"
 
     initial_names = [_branch_name(lid) for lid in initial_list]
@@ -127,10 +143,12 @@ def run_cascading_simulation(
             post_net.line.at[lid, "in_service"] = False
         elif hasattr(post_net, "trafo") and (lid - trafo_offset) in post_net.trafo.index:
             post_net.trafo.at[lid - trafo_offset, "in_service"] = False
+        elif hasattr(post_net, "impedance") and (lid - imp_offset) in post_net.impedance.index:
+            post_net.impedance.at[lid - imp_offset, "in_service"] = False
 
     island_details = []
     try:
-        # Build connectivity graph directly from in-service buses, lines, and transformers
+        # Build connectivity graph directly from in-service buses, lines, transformers, and impedances
         graph = nx.Graph()
         for b_id, row in post_net.bus.iterrows():
             if bool(row.get("in_service", True)):
@@ -147,6 +165,13 @@ def run_cascading_simulation(
             for _, row in post_net.trafo.iterrows():
                 if bool(row.get("in_service", True)):
                     u, v = int(row["hv_bus"]), int(row["lv_bus"])
+                    if u in graph and v in graph:
+                        graph.add_edge(u, v)
+
+        if hasattr(post_net, "impedance") and len(post_net.impedance) > 0:
+            for _, row in post_net.impedance.iterrows():
+                if bool(row.get("in_service", True)):
+                    u, v = int(row["from_bus"]), int(row["to_bus"])
                     if u in graph and v in graph:
                         graph.add_edge(u, v)
 
@@ -189,7 +214,11 @@ def run_cascading_simulation(
     except Exception:
         island_details = []
 
-    total_branches = len(base_net.line) + (len(base_net.trafo) if hasattr(base_net, "trafo") else 0)
+    total_branches = (
+        len(base_net.line)
+        + (len(base_net.trafo) if hasattr(base_net, "trafo") else 0)
+        + (len(base_net.impedance) if hasattr(base_net, "impedance") else 0)
+    )
     degraded_islands = [isl for isl in island_details if isl["status"] != "SYNCHRONOUS_ONLINE"]
     if island_details and len(degraded_islands) == len(island_details):
         overall_status = "TOTAL_BLACKOUT"

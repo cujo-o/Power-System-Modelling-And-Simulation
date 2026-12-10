@@ -129,3 +129,86 @@ def test_bundled_open_source_10bus_benchmark_converges():
     assert len(res["buses"]) == 10
     assert len(res["lines"]) == 11
     assert any(br.get("is_transformer") for br in res["lines"])
+
+
+def test_impedance_transformers_and_sgen_power_balance():
+    """Models exported via pandapower `from_mpc` store 330/132 kV transformers in `net.impedance` and PQ gens in `net.sgen`."""
+    import pandapower as pp
+
+    net = pp.create_empty_network(f_hz=50.0, sn_mva=100.0)
+    b1 = pp.create_bus(net, vn_kv=330.0, name="EGBIN 3", index=1)
+    b2 = pp.create_bus(net, vn_kv=330.0, name="AJA 3", index=2)
+    b3 = pp.create_bus(net, vn_kv=132.0, name="AJA 132", index=3)
+    b4 = pp.create_bus(net, vn_kv=132.0, name="LEKKI 1", index=4)
+
+    pp.create_ext_grid(net, bus=b1, vm_pu=1.04, name="Egbin Slack")
+    pp.create_sgen(net, bus=b2, p_mw=30.0, q_mvar=5.0, name="Aja IPP")
+    pp.create_load(net, bus=b3, p_mw=45.0, q_mvar=9.0, name="Aja 132 Load")
+    pp.create_load(net, bus=b4, p_mw=35.0, q_mvar=7.0, name="Lekki Load")
+
+    pp.create_line_from_parameters(
+        net, from_bus=b1, to_bus=b2, length_km=25.0,
+        r_ohm_per_km=0.032, x_ohm_per_km=0.31, c_nf_per_km=11.0, max_i_ka=1.2,
+        name="EGBIN 3 - AJA 3", index=0,
+    )
+    pp.create_line_from_parameters(
+        net, from_bus=b3, to_bus=b4, length_km=18.0,
+        r_ohm_per_km=0.08, x_ohm_per_km=0.38, c_nf_per_km=9.0, max_i_ka=0.6,
+        name="AJA 132 - LEKKI 1", index=1,
+    )
+    pp.create_impedance(
+        net, from_bus=b2, to_bus=b3, rft_pu=0.0012, xft_pu=0.12, sn_mva=150.0, name="", index=0
+    )
+
+    res = solve_power_flow(net, model_name="case132_impedance_regression")
+    assert res["converged"] is True
+    assert res["message"] is None
+    assert len(res["lines"]) == 3
+
+    tx = next(br for br in res["lines"] if br.get("is_transformer"))
+    assert "330/132kV Tx" in tx["name"]
+    assert abs(tx["flow_mw"]) > 70.0
+    assert tx["loading_percent"] > 45.0
+    assert abs(res["total_gen_mw"] - (res["total_load_mw"] + res["total_losses_mw"])) < 1.0
+
+    # Tripping the 330/132 kV impedance transformer cleanly de-energizes the downstream 132 kV pocket
+    tripped = solve_power_flow(net, model_name="case132_impedance_regression", tripped_lines=[tx["id"]])
+    assert tripped["converged"] is True
+    aja_132 = next(b for b in tripped["buses"] if b["id"] == b3)
+    lekki_1 = next(b for b in tripped["buses"] if b["id"] == b4)
+    assert aja_132["in_service"] is False and aja_132["v_pu"] == 0.0
+    assert lekki_1["in_service"] is False and lekki_1["v_pu"] == 0.0
+
+
+def test_disconnected_regional_pocket_converges_ac_and_isolates_radial_trips():
+    """Pre-existing slackless 132 kV islands converge via AC regional infeeds while newly tripped spurs black out."""
+    import pandapower as pp
+
+    net = pp.create_empty_network(f_hz=50.0, sn_mva=100.0)
+    b1 = pp.create_bus(net, vn_kv=330.0, name="MAIN 330", index=1)
+    b2 = pp.create_bus(net, vn_kv=330.0, name="SPUR 330", index=2)
+    b3 = pp.create_bus(net, vn_kv=132.0, name="POCKET HUB", index=3)
+    b4 = pp.create_bus(net, vn_kv=132.0, name="POCKET END", index=4)
+
+    pp.create_ext_grid(net, bus=b1, vm_pu=1.04, name="Main Slack")
+    pp.create_load(net, bus=b2, p_mw=50.0, q_mvar=10.0)
+    pp.create_load(net, bus=b4, p_mw=25.0, q_mvar=5.0)
+    pp.create_line_from_parameters(
+        net, from_bus=b1, to_bus=b2, length_km=30.0,
+        r_ohm_per_km=0.032, x_ohm_per_km=0.31, c_nf_per_km=11.0, max_i_ka=1.2, index=1,
+    )
+    pp.create_line_from_parameters(
+        net, from_bus=b3, to_bus=b4, length_km=20.0,
+        r_ohm_per_km=0.08, x_ohm_per_km=0.38, c_nf_per_km=9.0, max_i_ka=0.6, index=2,
+    )
+
+    base = solve_power_flow(net, model_name="Multi-Island")
+    assert base["converged"] is True
+    assert base["message"] is None
+    assert all(b["in_service"] for b in base["buses"])
+
+    # Tripping the line inside the 132 kV pocket leaves the hub energized and blacks out the severed end
+    tripped = solve_power_flow(net, model_name="Multi-Island", tripped_lines=[2])
+    assert tripped["converged"] is True
+    end_bus = next(b for b in tripped["buses"] if b["id"] == b4)
+    assert end_bus["in_service"] is False and end_bus["v_pu"] == 0.0

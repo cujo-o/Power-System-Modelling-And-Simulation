@@ -5,9 +5,9 @@ import math
 import re
 from typing import Dict, List, Optional
 
+import networkx as nx
 import numpy as np
 import pandapower as pp
-import pandapower.topology as top
 
 from config import CONDUCTOR_CATALOG, settings
 from models.schemas import GeneratorOverrideElement, PowerFlowVariables
@@ -50,6 +50,26 @@ def compute_trafo_id_offset(net: pp.pandapowerNet) -> int:
     if line_ids.isdisjoint(trafo_ids):
         return 0
     return int(max(line_ids)) + 1000
+
+
+def compute_impedance_id_offset(net: pp.pandapowerNet) -> int:
+    """
+    Returns a deterministic integer offset for `net.impedance` branch API IDs
+    (used by pandapower MATPOWER imports for inter-voltage transformers) so they
+    never collide with `net.line` or `net.trafo` API IDs.
+    """
+    if not hasattr(net, "impedance") or len(net.impedance) == 0:
+        return 0
+    occupied = set()
+    if hasattr(net, "line") and len(net.line) > 0:
+        occupied.update(int(i) for i in net.line.index)
+    if hasattr(net, "trafo") and len(net.trafo) > 0:
+        trafo_offset = compute_trafo_id_offset(net)
+        occupied.update(int(i) + trafo_offset for i in net.trafo.index)
+    imp_ids = set(int(i) for i in net.impedance.index)
+    if occupied.isdisjoint(imp_ids):
+        return 0
+    return int(max(occupied)) + 1000
 
 
 def _compute_generator_override_mw(ovr: GeneratorOverrideElement, current_p_mw: float) -> float:
@@ -108,10 +128,69 @@ def solve_power_flow(
             "message": "No active grid model in memory. Select or upload a model.",
         }
 
+    # Capture baseline connectivity before N-1 trips/bus outages so we distinguish
+    # pre-existing regional sub-transmission islands from newly isolated blackouts.
+    base_graph = nx.Graph()
+    for b_id, b_row in base_net.bus.iterrows():
+        if bool(b_row.get("in_service", True)):
+            base_graph.add_node(int(b_id))
+    if hasattr(base_net, "line") and len(base_net.line) > 0:
+        for _, l_row in base_net.line.iterrows():
+            if bool(l_row.get("in_service", True)):
+                u, v = int(l_row["from_bus"]), int(l_row["to_bus"])
+                if u in base_graph and v in base_graph:
+                    base_graph.add_edge(u, v)
+    if hasattr(base_net, "trafo") and len(base_net.trafo) > 0:
+        for _, t_row in base_net.trafo.iterrows():
+            if bool(t_row.get("in_service", True)):
+                u, v = int(t_row["hv_bus"]), int(t_row["lv_bus"])
+                if u in base_graph and v in base_graph:
+                    base_graph.add_edge(u, v)
+    if hasattr(base_net, "impedance") and len(base_net.impedance) > 0:
+        for _, imp_row in base_net.impedance.iterrows():
+            if bool(imp_row.get("in_service", True)):
+                u, v = int(imp_row["from_bus"]), int(imp_row["to_bus"])
+                if u in base_graph and v in base_graph:
+                    base_graph.add_edge(u, v)
+
+    base_ext_buses = (
+        set(int(b) for b in base_net.ext_grid["bus"].tolist())
+        if hasattr(base_net, "ext_grid") and len(base_net.ext_grid) > 0
+        else set()
+    )
+    base_gen_buses = (
+        set(
+            int(g["bus"])
+            for _, g in base_net.gen.iterrows()
+            if bool(g.get("in_service", True))
+        )
+        if hasattr(base_net, "gen") and len(base_net.gen) > 0
+        else set()
+    )
+    base_load_buses = (
+        set(int(b) for b in base_net.load["bus"].tolist())
+        if hasattr(base_net, "load") and len(base_net.load) > 0
+        else set()
+    )
+    # Designate one canonical regional infeed anchor per pre-existing slackless island
+    # so post-contingency radial splits still black out downstream buses accurately.
+    base_infeed_buses: set[int] = set()
+    for comp in nx.connected_components(base_graph):
+        if comp & base_ext_buses or comp & base_gen_buses:
+            continue
+        if len(comp) >= 2:
+            hub_bus = max(comp, key=lambda b: (base_graph.degree(b), -b))
+            base_infeed_buses.add(int(hub_bus))
+        elif len(comp) == 1:
+            single_b = next(iter(comp))
+            if single_b in base_load_buses:
+                base_infeed_buses.add(int(single_b))
+
     net = copy.deepcopy(base_net)
     vars_deck = pf_variables or PowerFlowVariables()
     outages = set(tripped_lines or [])
     trafo_offset = compute_trafo_id_offset(net)
+    imp_offset = compute_impedance_id_offset(net)
 
     # 1. Apply regional planning additions with deterministic bus IDs
     next_bus_id = int(net.bus.index.max()) + 1 if len(net.bus) > 0 else 1
@@ -131,6 +210,8 @@ def solve_power_flow(
     existing_branch_ids = set(int(i) for i in net.line.index)
     if hasattr(net, "trafo") and len(net.trafo) > 0:
         existing_branch_ids.update(int(i) + trafo_offset for i in net.trafo.index)
+    if hasattr(net, "impedance") and len(net.impedance) > 0:
+        existing_branch_ids.update(int(i) + imp_offset for i in net.impedance.index)
     next_line_id = (max(existing_branch_ids) + 1) if existing_branch_ids else 1
 
     for nl in vars_deck.newLines:
@@ -162,14 +243,20 @@ def solve_power_flow(
                 name=ng.name,
             )
 
-    # 2. Apply N-1 line and transformer breaker outages
+    # 2. Apply N-1 line, transformer, and impedance-branch breaker outages
     for branch_id in outages:
         if branch_id in net.line.index:
             net.line.at[branch_id, "in_service"] = False
-        elif hasattr(net, "trafo") and len(net.trafo) > 0:
+            continue
+        if hasattr(net, "trafo") and len(net.trafo) > 0:
             raw_tid = branch_id - trafo_offset
             if raw_tid in net.trafo.index:
                 net.trafo.at[raw_tid, "in_service"] = False
+                continue
+        if hasattr(net, "impedance") and len(net.impedance) > 0:
+            raw_iid = branch_id - imp_offset
+            if raw_iid in net.impedance.index:
+                net.impedance.at[raw_iid, "in_service"] = False
 
     # 3. Guarantee a valid slack reference bus
     if len(net.ext_grid) == 0:
@@ -192,7 +279,18 @@ def solve_power_flow(
 
     if len(net.load) > 0:
         net.load["p_mw"] = net.load["p_mw"] * load_scale
-        net.load["q_mvar"] = net.load["p_mw"] * tan_phi
+        # Preserve native measured reactive power when targetPowerFactor is at its default (0.90)
+        # so multi-voltage models with measured Q are not pushed past voltage collapse.
+        use_native_q = (
+            abs(vars_deck.targetPowerFactor - 0.90) < 1e-6
+            and "q_mvar" in net.load
+            and net.load["q_mvar"].notna().any()
+            and float(net.load["q_mvar"].fillna(0.0).abs().sum()) > 1e-3
+        )
+        if use_native_q:
+            net.load["q_mvar"] = net.load["q_mvar"].fillna(net.load["p_mw"] * tan_phi) * load_scale
+        else:
+            net.load["q_mvar"] = net.load["p_mw"] * tan_phi
 
     if len(net.gen) > 0:
         net.gen["p_mw"] = net.gen["p_mw"] * load_scale
@@ -202,12 +300,19 @@ def solve_power_flow(
         if "vm_pu" in net.gen:
             net.gen["vm_pu"] = np.clip(net.gen["vm_pu"] + voltage_shift, 0.95, 1.12)
 
+    if hasattr(net, "sgen") and len(net.sgen) > 0:
+        net.sgen["p_mw"] = net.sgen["p_mw"] * load_scale
+        if "q_mvar" in net.sgen:
+            net.sgen["q_mvar"] = net.sgen["q_mvar"] * load_scale
+
     derating = max(0.5, min(1.5, vars_deck.thermalDeratingFactor))
     if derating != 1.0:
         if len(net.line) > 0:
             net.line["max_i_ka"] = net.line["max_i_ka"] * derating
         if hasattr(net, "trafo") and len(net.trafo) > 0:
             net.trafo["sn_mva"] = net.trafo["sn_mva"] * derating
+        if hasattr(net, "impedance") and len(net.impedance) > 0:
+            net.impedance["sn_mva"] = net.impedance["sn_mva"] * derating
 
     if vars_deck.shuntMvarCompensation != 0.0:
         if len(net.load) > 0:
@@ -254,8 +359,11 @@ def solve_power_flow(
             if hasattr(net, "trafo") and len(net.trafo) > 0:
                 incident_tr = (net.trafo["hv_bus"] == b_id) | (net.trafo["lv_bus"] == b_id)
                 net.trafo.loc[incident_tr, "in_service"] = False
+            if hasattr(net, "impedance") and len(net.impedance) > 0:
+                incident_imp = (net.impedance["from_bus"] == b_id) | (net.impedance["to_bus"] == b_id)
+                net.impedance.loc[incident_imp, "in_service"] = False
 
-    # 5b. Line and transformer physical / rating overrides
+    # 5b. Line, transformer, and impedance-branch physical / rating overrides
     for l_id, l_ovr in (vars_deck.lineOverrides or {}).items():
         if l_id in net.line.index:
             if l_ovr.name:
@@ -272,7 +380,8 @@ def solve_power_flow(
                 net.line.at[l_id, "max_i_ka"] = max(0.05, l_ovr.thermal_rating_mw / (SQRT_3 * vn_kv))
             if l_ovr.in_service is False:
                 net.line.at[l_id, "in_service"] = False
-        elif hasattr(net, "trafo") and len(net.trafo) > 0:
+            continue
+        if hasattr(net, "trafo") and len(net.trafo) > 0:
             raw_tid = l_id - trafo_offset
             if raw_tid in net.trafo.index:
                 if l_ovr.name:
@@ -281,6 +390,16 @@ def solve_power_flow(
                     net.trafo.at[raw_tid, "sn_mva"] = max(10.0, l_ovr.thermal_rating_mw)
                 if l_ovr.in_service is False:
                     net.trafo.at[raw_tid, "in_service"] = False
+                continue
+        if hasattr(net, "impedance") and len(net.impedance) > 0:
+            raw_iid = l_id - imp_offset
+            if raw_iid in net.impedance.index:
+                if l_ovr.name:
+                    net.impedance.at[raw_iid, "name"] = l_ovr.name
+                if l_ovr.thermal_rating_mw is not None:
+                    net.impedance.at[raw_iid, "sn_mva"] = max(10.0, l_ovr.thermal_rating_mw)
+                if l_ovr.in_service is False:
+                    net.impedance.at[raw_iid, "in_service"] = False
 
     # 5c. Generator dispatch, prime-mover physics, voltage setpoint, and service state overrides
     for b_id, g_ovr in (vars_deck.generatorOverrides or {}).items():
@@ -436,27 +555,84 @@ def solve_power_flow(
                     net.load.loc[sheddable, "q_mvar"] = net.load.loc[sheddable, "q_mvar"] * (1.0 - shed_factor)
                     net_power_delta_mw += shed_mw
 
-    # 6. Isolate unsupplied buses to prevent singular Jacobians on split topologies
-    try:
-        pp.set_isolated_buses_out_of_service(net)
-        unsupplied = top.unsupplied_buses(net)
-        if unsupplied:
-            net.bus.loc[list(unsupplied), "in_service"] = False
-    except Exception:
-        pass
+    # Record authentic generator buses before adding any virtual regional slack infeeds
+    gen_bus_set = set(net.gen["bus"].tolist()) if len(net.gen) > 0 else set()
+    if len(net.ext_grid) > 0:
+        gen_bus_set.update(net.ext_grid["bus"].tolist())
+    if hasattr(net, "sgen") and len(net.sgen) > 0:
+        gen_bus_set.update(net.sgen["bus"].tolist())
+    load_bus_set = set(net.load["bus"].tolist()) if len(net.load) > 0 else set()
 
-    # Ensure at least one online slack bus exists if the original slack bus was disabled
-    active_ext = (
-        net.ext_grid[net.ext_grid["bus"].isin(net.bus.index[net.bus["in_service"].astype(bool)])]
+    # 6. Resolve connected components via NetworkX to prevent singular Jacobians on
+    #    multi-island 132/330 kV models and post-contingency split topologies.
+    active_graph = nx.Graph()
+    for b_id, b_row in net.bus.iterrows():
+        if bool(b_row.get("in_service", True)):
+            active_graph.add_node(int(b_id))
+    if hasattr(net, "line") and len(net.line) > 0:
+        for _, l_row in net.line.iterrows():
+            if bool(l_row.get("in_service", True)):
+                u, v = int(l_row["from_bus"]), int(l_row["to_bus"])
+                if u in active_graph and v in active_graph:
+                    active_graph.add_edge(u, v)
+    if hasattr(net, "trafo") and len(net.trafo) > 0:
+        for _, t_row in net.trafo.iterrows():
+            if bool(t_row.get("in_service", True)):
+                u, v = int(t_row["hv_bus"]), int(t_row["lv_bus"])
+                if u in active_graph and v in active_graph:
+                    active_graph.add_edge(u, v)
+    if hasattr(net, "impedance") and len(net.impedance) > 0:
+        for _, imp_row in net.impedance.iterrows():
+            if bool(imp_row.get("in_service", True)):
+                u, v = int(imp_row["from_bus"]), int(imp_row["to_bus"])
+                if u in active_graph and v in active_graph:
+                    active_graph.add_edge(u, v)
+
+    online_ext_buses = (
+        set(
+            int(b)
+            for b in net.ext_grid["bus"].tolist()
+            if b in active_graph
+        )
         if len(net.ext_grid) > 0
-        else net.ext_grid
+        else set()
     )
-    if len(active_ext) == 0:
-        online_buses = net.bus.index[net.bus["in_service"].astype(bool)].tolist()
-        if online_buses:
-            pp.create_ext_grid(net, bus=int(online_buses[0]), vm_pu=vars_deck.slackVoltagePu, name="Backup Slack")
+    online_gens_df = (
+        net.gen[net.gen["in_service"].astype(bool)] if len(net.gen) > 0 else net.gen
+    )
+    infeed_v_pu = min(1.03, max(0.98, vars_deck.slackVoltagePu - 0.02))
 
-    # Pre-aggregate per-bus loads and generators once (O(N)) for DC fallback and telemetry flags
+    for comp in nx.connected_components(active_graph):
+        if comp & online_ext_buses:
+            continue
+
+        comp_gens = (
+            online_gens_df[online_gens_df["bus"].isin(comp)]
+            if len(online_gens_df) > 0
+            else online_gens_df
+        )
+        comp_infeeds = comp & base_infeed_buses
+
+        if len(comp_gens) > 0:
+            # Promote the largest online generator in this island to its local slack reference
+            slack_gen_idx = comp_gens["p_mw"].idxmax()
+            s_bus = int(net.gen.at[slack_gen_idx, "bus"])
+            s_vm = clean_float(net.gen.at[slack_gen_idx, "vm_pu"], infeed_v_pu) if "vm_pu" in net.gen else infeed_v_pu
+            pp.create_ext_grid(net, bus=s_bus, vm_pu=s_vm, name="Island Slack")
+            net.gen.drop(slack_gen_idx, inplace=True)
+            online_gens_df = net.gen[net.gen["in_service"].astype(bool)] if len(net.gen) > 0 else net.gen
+            online_ext_buses.add(s_bus)
+        elif comp_infeeds:
+            # Pre-existing disconnected regional pocket anchored at its canonical hub bus
+            ref_bus = min(comp_infeeds)
+            ref_v = infeed_v_pu if len(comp) >= 2 else 1.0
+            pp.create_ext_grid(net, bus=int(ref_bus), vm_pu=ref_v, name="Regional Infeed")
+            online_ext_buses.add(int(ref_bus))
+        else:
+            # Post-contingency blackout island separated from slack and infeed with zero generation
+            net.bus.loc[list(comp), "in_service"] = False
+
+    # Pre-aggregate per-bus loads and generators once (O(N)) for DC fallback
     active_loads = net.load[net.load["in_service"].astype(bool)] if len(net.load) > 0 else net.load
     active_gens = net.gen[net.gen["in_service"].astype(bool)] if len(net.gen) > 0 else net.gen
     load_p_by_bus: Dict[int, float] = (
@@ -465,10 +641,6 @@ def solve_power_flow(
     gen_p_by_bus: Dict[int, float] = (
         active_gens.groupby("bus")["p_mw"].sum().to_dict() if len(active_gens) > 0 else {}
     )
-    gen_bus_set = set(net.gen["bus"].tolist()) if len(net.gen) > 0 else set()
-    if len(net.ext_grid) > 0:
-        gen_bus_set.update(net.ext_grid["bus"].tolist())
-    load_bus_set = set(net.load["bus"].tolist()) if len(net.load) > 0 else set()
 
     # 7. Multi-stage AC solver with DC linearized approximation fallback
     converged = False
@@ -477,8 +649,19 @@ def solve_power_flow(
 
     solver_stages = [
         ("nr", {"init": "flat", "max_iteration": 50, "tolerance_mva": 1e-3, "enforce_q_limits": False}, None),
+        ("nr", {"init": "dc", "max_iteration": 60, "tolerance_mva": 1e-3, "enforce_q_limits": False}, None),
         ("nr", {"init": "auto", "max_iteration": 60, "tolerance_mva": 1e-3, "enforce_q_limits": False}, None),
-        ("iwamoto", {"max_iteration": 80, "tolerance_mva": 1e-3}, "Solved via Iwamoto damped AC power flow."),
+        (
+            "nr",
+            {
+                "init": "flat",
+                "max_iteration": 80,
+                "tolerance_mva": 1e-3,
+                "enforce_q_limits": False,
+                "iwamoto_multiplier": True,
+            },
+            "Solved via Iwamoto damped AC power flow.",
+        ),
         ("fdpb", {"max_iteration": 80, "tolerance_mva": 1e-3}, "Solved via fast-decoupled AC power flow."),
     ]
 
@@ -625,18 +808,74 @@ def solve_power_flow(
                 "losses_mw": round(losses, 2),
             })
 
+    has_res_imp = hasattr(net, "res_impedance")
+    if hasattr(net, "impedance") and len(net.impedance) > 0:
+        for i_idx in net.impedance.index:
+            imp_row = net.impedance.loc[i_idx]
+            in_srv = bool(imp_row.get("in_service", True))
+            f_bus = int(imp_row["from_bus"])
+            t_bus = int(imp_row["to_bus"])
+            vn_f = clean_float(net.bus.at[f_bus, "vn_kv"], 330.0) if f_bus in net.bus.index else 330.0
+            vn_t = clean_float(net.bus.at[t_bus, "vn_kv"], 132.0) if t_bus in net.bus.index else 132.0
+            is_tx = abs(vn_f - vn_t) > 1.0
+            vn_hv = max(vn_f, vn_t)
+            vn_lv = min(vn_f, vn_t)
+            sn_mva = max(1.0, clean_float(imp_row.get("sn_mva"), 150.0))
+
+            flow_mw, loading, losses = 0.0, 0.0, 0.0
+            if in_srv and has_res_imp and i_idx in net.res_impedance.index:
+                p_from = clean_float(net.res_impedance.at[i_idx, "p_from_mw"], 0.0)
+                q_from = clean_float(net.res_impedance.at[i_idx, "q_from_mvar"], 0.0)
+                p_to = clean_float(net.res_impedance.at[i_idx, "p_to_mw"], 0.0)
+                q_to = clean_float(net.res_impedance.at[i_idx, "q_to_mvar"], 0.0)
+                flow_mw = p_from
+                s_max = max(math.hypot(p_from, q_from), math.hypot(p_to, q_to))
+                loading = (s_max / sn_mva) * 100.0
+                losses = clean_float(net.res_impedance.at[i_idx, "pl_mw"], 0.0)
+
+            raw_name = str(imp_row.get("name") or "").strip()
+            if not raw_name or raw_name.lower() == "nan":
+                f_name = str(net.bus.at[f_bus, "name"]) if f_bus in net.bus.index else f"Bus #{f_bus}"
+                t_name = str(net.bus.at[t_bus, "name"]) if t_bus in net.bus.index else f"Bus #{t_bus}"
+                raw_name = (
+                    f"{f_name} - {t_name} ({int(round(vn_hv))}/{int(round(vn_lv))}kV Tx)"
+                    if is_tx
+                    else f"{f_name} - {t_name}"
+                )
+
+            rft = clean_float(imp_row.get("rft_pu"), 0.002)
+            xft = clean_float(imp_row.get("xft_pu"), 0.12)
+            lines_out.append({
+                "id": int(i_idx) + imp_offset,
+                "name": raw_name,
+                "from_bus": f_bus,
+                "to_bus": t_bus,
+                "in_service": in_srv,
+                "is_transformer": is_tx,
+                "sn_mva": round(sn_mva, 1),
+                "vn_hv_kv": round(vn_hv, 1),
+                "vn_lv_kv": round(vn_lv, 1),
+                "vk_percent": round(math.hypot(rft, xft) * 100.0, 2),
+                "loading_percent": round(loading, 1),
+                "flow_mw": round(flow_mw, 1),
+                "p_mw": round(flow_mw, 1),
+                "losses_mw": round(losses, 2),
+            })
+
     lines_out.sort(key=lambda item: item["id"])
 
     # 10. Compute accurate system totals and primary settling frequency
     gen_res = clean_float(net.res_gen["p_mw"].sum(), 0.0) if (hasattr(net, "res_gen") and len(net.res_gen) > 0) else 0.0
+    sgen_res = clean_float(net.res_sgen["p_mw"].sum(), 0.0) if (hasattr(net, "res_sgen") and len(net.res_sgen) > 0) else 0.0
     ext_res = clean_float(net.res_ext_grid["p_mw"].sum(), 0.0) if (hasattr(net, "res_ext_grid") and len(net.res_ext_grid) > 0) else 0.0
     load_res = clean_float(net.res_load["p_mw"].sum(), 0.0) if (hasattr(net, "res_load") and len(net.res_load) > 0) else 0.0
     line_loss_res = clean_float(net.res_line["pl_mw"].sum(), 0.0) if (has_res_line and len(net.res_line) > 0) else 0.0
     trafo_loss_res = clean_float(net.res_trafo["pl_mw"].sum(), 0.0) if (has_res_trafo and len(net.res_trafo) > 0) else 0.0
+    imp_loss_res = clean_float(net.res_impedance["pl_mw"].sum(), 0.0) if (has_res_imp and len(net.res_impedance) > 0) else 0.0
 
-    total_gen = round(max(0.0, gen_res + ext_res), 1)
+    total_gen = round(max(0.0, gen_res + sgen_res + ext_res), 1)
     total_load = round(max(0.0, load_res), 1)
-    total_losses = round(max(0.0, line_loss_res + trafo_loss_res), 1)
+    total_losses = round(max(0.0, line_loss_res + trafo_loss_res + imp_loss_res), 1)
 
     if total_gen == 0.0 and not used_dc_fallback:
         total_gen = round(sum(abs(b["p_mw"]) for b in buses_out if b["p_mw"] < 0), 1)

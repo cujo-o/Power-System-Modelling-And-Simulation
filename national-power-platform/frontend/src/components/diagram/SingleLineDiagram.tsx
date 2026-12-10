@@ -116,6 +116,637 @@ function voltageClassColor(vnKv?: number): string {
   return '#475569';
 }
 
+interface CanonicalEdge {
+  u: number;
+  v: number;
+  isTx: boolean;
+}
+
+/** Runs compact force-directed + bounding-box separation on a single connected component. */
+function layoutComponentNodes(
+  compNodes: number[],
+  buses: BusData[],
+  globalAdj: number[][],
+  allEdges: CanonicalEdge[]
+): Map<number, Point> {
+  const M = compNodes.length;
+  const result = new Map<number, Point>();
+  if (M === 0) return result;
+  if (M === 1) {
+    result.set(compNodes[0], { x: 0, y: 0 });
+    return result;
+  }
+  if (M === 2) {
+    result.set(compNodes[0], { x: -85, y: 0 });
+    result.set(compNodes[1], { x: 85, y: 0 });
+    return result;
+  }
+
+  const localIdxOf = new Map<number, number>();
+  compNodes.forEach((gIdx, lIdx) => localIdxOf.set(gIdx, lIdx));
+
+  const localAdj: number[][] = Array.from({ length: M }, () => []);
+  const localEdges: CanonicalEdge[] = [];
+  for (const e of allEdges) {
+    const lu = localIdxOf.get(e.u);
+    const lv = localIdxOf.get(e.v);
+    if (lu !== undefined && lv !== undefined) {
+      localAdj[lu].push(lv);
+      localAdj[lv].push(lu);
+      localEdges.push({ u: lu, v: lv, isTx: e.isTx });
+    }
+  }
+
+  const nodeDegree = compNodes.map((gIdx) => globalAdj[gIdx].length);
+  const posArr: Point[] = Array.from({ length: M }, () => ({ x: 0, y: 0 }));
+
+  // Detect mixed-voltage hierarchical topology (e.g. 330 kV backbone + 132 kV feeders)
+  const kvs = compNodes.map((gIdx) => Math.round(buses[gIdx]?.vn_kv ?? 330));
+  const maxKv = Math.max(...kvs);
+  const hvLocals: number[] = [];
+  const lvLocals: number[] = [];
+  kvs.forEach((kv, lIdx) => {
+    if (kv >= maxKv * 0.8) hvLocals.push(lIdx);
+    else lvLocals.push(lIdx);
+  });
+  const isHierarchical = hvLocals.length >= 4 && lvLocals.length >= 8;
+
+  if (isHierarchical) {
+    // Phase 1: Layout HV backbone (e.g. 330 kV substations) first in a spacious landscape ring
+    const hvSet = new Set(hvLocals);
+    const hvMap = new Map<number, number>();
+    hvLocals.forEach((lIdx, hIdx) => hvMap.set(lIdx, hIdx));
+    const H = hvLocals.length;
+    const hvEdges: [number, number][] = [];
+    const hvAdj: number[][] = Array.from({ length: H }, () => []);
+    for (const e of localEdges) {
+      if (hvSet.has(e.u) && hvSet.has(e.v)) {
+        const hu = hvMap.get(e.u)!;
+        const hv = hvMap.get(e.v)!;
+        hvAdj[hu].push(hv);
+        hvAdj[hv].push(hu);
+        hvEdges.push([hu, hv]);
+      }
+    }
+
+    const hvVisited = new Set<number>();
+    const hvBfs: number[] = [];
+    for (let i = 0; i < H; i++) {
+      if (hvVisited.has(i)) continue;
+      const q = [i];
+      hvVisited.add(i);
+      while (q.length > 0) {
+        const curr = q.shift()!;
+        hvBfs.push(curr);
+        for (const nbr of hvAdj[curr]) {
+          if (!hvVisited.has(nbr)) {
+            hvVisited.add(nbr);
+            q.push(nbr);
+          }
+        }
+      }
+    }
+
+    const hvRadius = Math.min(720, Math.max(260, H * 11.5));
+    const hvPos: Point[] = Array.from({ length: H }, () => ({ x: 0, y: 0 }));
+    hvBfs.forEach((hIdx, ord) => {
+      const theta = (ord / H) * 2 * Math.PI;
+      hvPos[hIdx] = {
+        x: Math.cos(theta) * hvRadius * 1.48,
+        y: Math.sin(theta) * hvRadius * 0.82,
+      };
+    });
+
+    const hvIdeal = 210;
+    const hvKSq = hvIdeal * hvIdeal;
+    const hvIters = 105;
+    let hvTemp = Math.min(180, hvRadius * 0.6);
+    const hvDt = hvTemp / hvIters;
+    for (let it = 0; it < hvIters; it++) {
+      const dxArr = new Float64Array(H);
+      const dyArr = new Float64Array(H);
+      for (let i = 0; i < H; i++) {
+        for (let j = i + 1; j < H; j++) {
+          const dx = hvPos[i].x - hvPos[j].x;
+          const dy = hvPos[i].y - hvPos[j].y;
+          if (Math.abs(dx) > 900 || Math.abs(dy) > 700) continue;
+          const dist = Math.hypot(dx * 0.85, dy * 1.15) || 1;
+          if (dist < 820) {
+            const f = (hvKSq * 1.1) / dist;
+            const fx = (dx / dist) * f;
+            const fy = (dy / dist) * f;
+            dxArr[i] += fx;
+            dyArr[i] += fy;
+            dxArr[j] -= fx;
+            dyArr[j] -= fy;
+          }
+        }
+      }
+      for (const [u, v] of hvEdges) {
+        const dx = hvPos[v].x - hvPos[u].x;
+        const dy = hvPos[v].y - hvPos[u].y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const f = (dist * dist) / hvIdeal;
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        dxArr[u] += fx;
+        dyArr[u] += fy;
+        dxArr[v] -= fx;
+        dyArr[v] -= fy;
+      }
+      for (let i = 0; i < H; i++) {
+        dxArr[i] += -hvPos[i].x * 0.012;
+        dyArr[i] += -hvPos[i].y * 0.022;
+        const dLen = Math.hypot(dxArr[i], dyArr[i]) || 1;
+        const step = Math.min(dLen, hvTemp);
+        hvPos[i].x += (dxArr[i] / dLen) * step;
+        hvPos[i].y += (dyArr[i] / dLen) * step;
+      }
+      hvTemp -= hvDt;
+    }
+
+    // Transfer spacious HV backbone coordinates and compute HV centroid
+    let hvCx = 0;
+    let hvCy = 0;
+    hvLocals.forEach((lIdx, hIdx) => {
+      posArr[lIdx] = { x: hvPos[hIdx].x * 1.55, y: hvPos[hIdx].y * 1.55 };
+      hvCx += posArr[lIdx].x;
+      hvCy += posArr[lIdx].y;
+    });
+    hvCx /= H;
+    hvCy /= H;
+
+    // Phase 2: Multi-source BFS from all HV hubs to seed LV feeders radially around their parent HV substation
+    const ownerHv = new Int32Array(M).fill(-1);
+    const hopDist = new Int32Array(M).fill(999);
+    const bfsQ: number[] = [];
+    for (const hLocal of hvLocals) {
+      ownerHv[hLocal] = hLocal;
+      hopDist[hLocal] = 0;
+      bfsQ.push(hLocal);
+    }
+    let qHead = 0;
+    while (qHead < bfsQ.length) {
+      const curr = bfsQ[qHead++];
+      for (const nbr of localAdj[curr]) {
+        if (hopDist[nbr] > hopDist[curr] + 1) {
+          hopDist[nbr] = hopDist[curr] + 1;
+          ownerHv[nbr] = ownerHv[curr];
+          bfsQ.push(nbr);
+        }
+      }
+    }
+
+    const lvGroups = new Map<number, number[]>();
+    for (const lIdx of lvLocals) {
+      const parent = ownerHv[lIdx] >= 0 ? ownerHv[lIdx] : hvLocals[0];
+      if (!lvGroups.has(parent)) lvGroups.set(parent, []);
+      lvGroups.get(parent)!.push(lIdx);
+    }
+
+    lvGroups.forEach((members, parentHv) => {
+      members.sort((a, b) => hopDist[a] - hopDist[b] || a - b);
+      const pPos = posArr[parentHv];
+      const baseAngle = Math.atan2(pPos.y - hvCy, pPos.x - hvCx);
+      const count = members.length;
+      const spread = Math.min(Math.PI * 1.75, Math.max(Math.PI * 0.75, count * 0.28));
+      members.forEach((lIdx, idx) => {
+        const frac = count === 1 ? 0 : idx / (count - 1) - 0.5;
+        const ang = baseAngle + frac * spread;
+        const rad = 95 + Math.min(6, hopDist[lIdx]) * 58 + (idx % 2) * 26;
+        posArr[lIdx] = {
+          x: pPos.x + Math.cos(ang) * rad,
+          y: pPos.y + Math.sin(ang) * rad,
+        };
+      });
+    });
+
+    // Phase 3: Joint relaxation keeping 132 kV pockets tight around their 330/132 kV transformers
+    const jointIters = 70;
+    let temp = 95;
+    const dt = temp / jointIters;
+    const baseKSq = 105 * 105;
+    for (let it = 0; it < jointIters; it++) {
+      const dispX = new Float64Array(M);
+      const dispY = new Float64Array(M);
+
+      for (let i = 0; i < M; i++) {
+        const ix = posArr[i].x;
+        const iy = posArr[i].y;
+        for (let j = i + 1; j < M; j++) {
+          const dx = ix - posArr[j].x;
+          const dy = iy - posArr[j].y;
+          if (Math.abs(dx) > 360 || Math.abs(dy) > 290) continue;
+          const dist = Math.hypot(dx * 0.86, dy * 1.14) || 1;
+          if (dist < 330) {
+            const f = (baseKSq * 0.82) / dist;
+            const fx = (dx / dist) * f;
+            const fy = (dy / dist) * f;
+            dispX[i] += fx;
+            dispY[i] += fy;
+            dispX[j] -= fx;
+            dispY[j] -= fy;
+          }
+        }
+      }
+
+      for (const e of localEdges) {
+        const dx = posArr[e.v].x - posArr[e.u].x;
+        const dy = posArr[e.v].y - posArr[e.u].y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const bothHv = hvSet.has(e.u) && hvSet.has(e.v);
+        const targetLen = e.isTx
+          ? 92
+          : bothHv
+          ? 210
+          : nodeDegree[e.u] <= 1 || nodeDegree[e.v] <= 1
+          ? 82
+          : 102;
+        const f = (dist * dist) / targetLen;
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        dispX[e.u] += fx;
+        dispY[e.u] += fy;
+        dispX[e.v] -= fx;
+        dispY[e.v] -= fy;
+      }
+
+      for (let i = 0; i < M; i++) {
+        dispX[i] += (hvCx - posArr[i].x) * 0.008;
+        dispY[i] += (hvCy - posArr[i].y) * 0.015;
+        const dLen = Math.hypot(dispX[i], dispY[i]) || 1;
+        // Anchor HV hubs with slightly gentler step so macro geography stays stable
+        const maxStep = hvSet.has(i) ? temp * 0.45 : temp;
+        const step = Math.min(dLen, maxStep);
+        posArr[i].x += (dispX[i] / dLen) * step;
+        posArr[i].y += (dispY[i] / dLen) * step;
+      }
+      temp -= dt;
+    }
+  } else {
+    // Single-voltage compact landscape BFS + force-directed layout
+    const visited = new Set<number>();
+    const bfsOrder: number[] = [];
+    for (let i = 0; i < M; i++) {
+      if (visited.has(i)) continue;
+      const queue = [i];
+      visited.add(i);
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        bfsOrder.push(curr);
+        for (const nbr of localAdj[curr]) {
+          if (!visited.has(nbr)) {
+            visited.add(nbr);
+            queue.push(nbr);
+          }
+        }
+      }
+    }
+
+    const radius = M <= 8 ? 140 : Math.min(440, M * 7.5);
+    const rx = radius * 1.45;
+    const ry = radius * 0.78;
+    bfsOrder.forEach((lIdx, orderIdx) => {
+      const theta = (orderIdx / M) * 2 * Math.PI;
+      posArr[lIdx] = {
+        x: Math.cos(theta) * rx,
+        y: Math.sin(theta) * ry,
+      };
+    });
+
+    const idealEdgeLen = M <= 10 ? 145 : Math.max(94, 130 - M * 0.35);
+    const kSq = idealEdgeLen * idealEdgeLen;
+    const iterations = M > 120 ? 65 : M > 30 ? 120 : 95;
+    let temp = Math.min(130, radius * 0.65);
+    const dt = temp / iterations;
+    const minEdgeDist = 56;
+    const enableNodeEdgeRepulsion = M <= 150;
+    const enableEdgeUncrossing = localEdges.length <= 160;
+
+    for (let it = 0; it < iterations; it++) {
+      const dispX = new Float64Array(M);
+      const dispY = new Float64Array(M);
+
+      for (let i = 0; i < M; i++) {
+        const ix = posArr[i].x;
+        const iy = posArr[i].y;
+        for (let j = i + 1; j < M; j++) {
+          const dx = ix - posArr[j].x;
+          const dy = iy - posArr[j].y;
+          if (Math.abs(dx) > 520 || Math.abs(dy) > 420) continue;
+          const dist = Math.hypot(dx * 0.85, dy * 1.15) || 1.0;
+          if (dist < 480) {
+            const f = (kSq * 0.85) / dist;
+            const fx = (dx / dist) * f;
+            const fy = (dy / dist) * f;
+            dispX[i] += fx;
+            dispY[i] += fy;
+            dispX[j] -= fx;
+            dispY[j] -= fy;
+          }
+        }
+      }
+
+      for (const e of localEdges) {
+        const dx = posArr[e.v].x - posArr[e.u].x;
+        const dy = posArr[e.v].y - posArr[e.u].y;
+        const dist = Math.hypot(dx, dy) || 1.0;
+        const targetLen =
+          nodeDegree[e.u] <= 1 || nodeDegree[e.v] <= 1 ? idealEdgeLen * 0.78 : idealEdgeLen;
+        const f = (dist * dist) / targetLen;
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        dispX[e.u] += fx;
+        dispY[e.u] += fy;
+        dispX[e.v] -= fx;
+        dispY[e.v] -= fy;
+      }
+
+      for (let i = 0; i < M; i++) {
+        dispX[i] += -posArr[i].x * 0.014;
+        dispY[i] += -posArr[i].y * 0.026;
+      }
+
+      if (enableNodeEdgeRepulsion) {
+        for (const e of localEdges) {
+          const ax = posArr[e.u].x;
+          const ay = posArr[e.u].y;
+          const bx = posArr[e.v].x;
+          const by = posArr[e.v].y;
+          const abx = bx - ax;
+          const aby = by - ay;
+          const abSq = abx * abx + aby * aby;
+          if (abSq < 1.0) continue;
+
+          const minX = Math.min(ax, bx) - minEdgeDist;
+          const maxX = Math.max(ax, bx) + minEdgeDist;
+          const minY = Math.min(ay, by) - minEdgeDist;
+          const maxY = Math.max(ay, by) + minEdgeDist;
+
+          for (let kIdx = 0; kIdx < M; kIdx++) {
+            if (kIdx === e.u || kIdx === e.v) continue;
+            const px = posArr[kIdx].x;
+            const py = posArr[kIdx].y;
+            if (px < minX || px > maxX || py < minY || py > maxY) continue;
+
+            const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / abSq));
+            if (t <= 0.08 || t >= 0.92) continue;
+
+            const diffX = px - (ax + t * abx);
+            const diffY = py - (ay + t * aby);
+            const dist = Math.hypot(diffX, diffY) || 1.0;
+            if (dist < minEdgeDist) {
+              const push = (minEdgeDist - dist) * 1.6;
+              const nx = (diffX / dist) * push;
+              const ny = (diffY / dist) * push;
+              dispX[kIdx] += nx;
+              dispY[kIdx] += ny;
+              dispX[e.u] -= nx * 0.35 * (1 - t);
+              dispY[e.u] -= ny * 0.35 * (1 - t);
+              dispX[e.v] -= nx * 0.35 * t;
+              dispY[e.v] -= ny * 0.35 * t;
+            }
+          }
+        }
+      }
+
+      if (enableEdgeUncrossing) {
+        for (let i = 0; i < localEdges.length; i++) {
+          const e1 = localEdges[i];
+          for (let j = i + 1; j < localEdges.length; j++) {
+            const e2 = localEdges[j];
+            if (e1.u === e2.u || e1.u === e2.v || e1.v === e2.u || e1.v === e2.v) continue;
+            if (!segmentsIntersect(posArr[e1.u], posArr[e1.v], posArr[e2.u], posArr[e2.v])) {
+              continue;
+            }
+
+            const d1x = posArr[e1.v].x - posArr[e1.u].x;
+            const d1y = posArr[e1.v].y - posArr[e1.u].y;
+            const len1 = Math.hypot(d1x, d1y) || 1;
+            const norm1x = -d1y / len1;
+            const norm1y = d1x / len1;
+
+            const d2x = posArr[e2.v].x - posArr[e2.u].x;
+            const d2y = posArr[e2.v].y - posArr[e2.u].y;
+            const len2 = Math.hypot(d2x, d2y) || 1;
+            const norm2x = -d2y / len2;
+            const norm2y = d2x / len2;
+
+            const pushMag = 14.0;
+            dispX[e1.u] += norm2x * pushMag;
+            dispY[e1.u] += norm2y * pushMag;
+            dispX[e1.v] += norm2x * pushMag;
+            dispY[e1.v] += norm2y * pushMag;
+            dispX[e2.u] += norm1x * pushMag;
+            dispY[e2.u] += norm1y * pushMag;
+            dispX[e2.v] += norm1x * pushMag;
+            dispY[e2.v] += norm1y * pushMag;
+          }
+        }
+      }
+
+      for (let i = 0; i < M; i++) {
+        const dLen = Math.hypot(dispX[i], dispY[i]) || 1.0;
+        const step = Math.min(dLen, temp);
+        posArr[i].x += (dispX[i] / dLen) * step;
+        posArr[i].y += (dispY[i] / dLen) * step;
+      }
+
+      temp -= dt;
+    }
+  }
+
+  // Width-aware bounding-box separation guaranteeing zero overlapping busbars or labels
+  const estHalfW = compNodes.map((_, lIdx) =>
+    Math.min(54, Math.max(32, 24 + (nodeDegree[lIdx] || 1) * 4.5))
+  );
+  const minDy = 80;
+  const sepPasses = M > 200 ? 28 : 34;
+  for (let pass = 0; pass < sepPasses; pass++) {
+    let moved = false;
+    for (let i = 0; i < M; i++) {
+      for (let j = i + 1; j < M; j++) {
+        const minDx = estHalfW[i] + estHalfW[j] + 44;
+        const dx = posArr[j].x - posArr[i].x;
+        const dy = posArr[j].y - posArr[i].y;
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        if (absDx < minDx && absDy < minDy) {
+          moved = true;
+          const overlapX = minDx - absDx;
+          const overlapY = minDy - absDy;
+          if (overlapX < overlapY * 1.15) {
+            const pushX = overlapX / 2 + 2;
+            const sign = dx >= 0 ? 1 : -1;
+            posArr[j].x += sign * pushX;
+            posArr[i].x -= sign * pushX;
+          } else {
+            const pushY = overlapY / 2 + 2;
+            const sign = dy >= 0 ? 1 : -1;
+            posArr[j].y += sign * pushY;
+            posArr[i].y -= sign * pushY;
+          }
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  compNodes.forEach((gIdx, lIdx) => {
+    result.set(gIdx, { x: posArr[lIdx].x, y: posArr[lIdx].y });
+  });
+  return result;
+}
+
+/**
+ * Computes a deterministic, component-aware, hierarchical multi-voltage SLD layout.
+ * Always uses ALL canonical branches regardless of breaker state so distances stay locked.
+ */
+function computeGridLayout(currentBuses: BusData[], currentLines: LineData[]): Record<number, Point> {
+  const N = currentBuses.length;
+  if (N === 0) return {};
+
+  const idToIndex = new Map<number, number>();
+  currentBuses.forEach((b, i) => idToIndex.set(b.id, i));
+
+  const adj: number[][] = Array.from({ length: N }, () => []);
+  const edgePairs: CanonicalEdge[] = [];
+  const seenEdges = new Set<string>();
+
+  const sortedLines = [...currentLines].sort((a, b) => a.id - b.id);
+  sortedLines.forEach((l) => {
+    const u = idToIndex.get(l.from_bus);
+    const v = idToIndex.get(l.to_bus);
+    if (u !== undefined && v !== undefined && u !== v) {
+      const key = u < v ? `${u}_${v}` : `${v}_${u}`;
+      if (!seenEdges.has(key)) {
+        seenEdges.add(key);
+        adj[u].push(v);
+        adj[v].push(u);
+        const isTx =
+          Boolean(l.is_transformer) ||
+          Math.abs((currentBuses[u]?.vn_kv ?? 330) - (currentBuses[v]?.vn_kv ?? 330)) > 1;
+        edgePairs.push({ u, v, isTx });
+      }
+    }
+  });
+
+  // Partition into connected components (sorted largest -> smallest)
+  const visited = new Set<number>();
+  const components: number[][] = [];
+  for (let i = 0; i < N; i++) {
+    if (visited.has(i)) continue;
+    const comp: number[] = [];
+    const queue = [i];
+    visited.add(i);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      comp.push(curr);
+      for (const nbr of adj[curr]) {
+        if (!visited.has(nbr)) {
+          visited.add(nbr);
+          queue.push(nbr);
+        }
+      }
+    }
+    components.push(comp);
+  }
+  components.sort((a, b) => b.length - a.length || a[0] - b[0]);
+
+  const finalPositions: Record<number, Point> = {};
+
+  if (components.length === 1) {
+    const placed = layoutComponentNodes(components[0], currentBuses, adj, edgePairs);
+    placed.forEach((pt, gIdx) => {
+      finalPositions[currentBuses[gIdx].id] = {
+        x: Math.round(pt.x + 820),
+        y: Math.round(pt.y + 500),
+      };
+    });
+    return finalPositions;
+  }
+
+  // Multi-component shelf packing (multi-bus islands + compact bottom grid for isolated buses)
+  const multiComps = components.filter((c) => c.length >= 2);
+  const singleNodes = components.filter((c) => c.length === 1).map((c) => c[0]);
+
+  interface PackedBox {
+    width: number;
+    height: number;
+    nodes: Array<{ gIdx: number; x: number; y: number }>;
+  }
+
+  const boxes: PackedBox[] = [];
+
+  for (const comp of multiComps) {
+    const placed = layoutComponentNodes(comp, currentBuses, adj, edgePairs);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    placed.forEach((pt) => {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    });
+    const nodes: Array<{ gIdx: number; x: number; y: number }> = [];
+    placed.forEach((pt, gIdx) => {
+      nodes.push({ gIdx, x: pt.x - minX, y: pt.y - minY });
+    });
+    boxes.push({
+      width: Math.max(140, maxX - minX + 120),
+      height: Math.max(90, maxY - minY + 100),
+      nodes,
+    });
+  }
+
+  if (singleNodes.length > 0) {
+    const cols = Math.min(8, Math.max(4, Math.ceil(Math.sqrt(singleNodes.length * 1.6))));
+    const cellW = 165;
+    const cellH = 90;
+    const nodes = singleNodes.map((gIdx, idx) => ({
+      gIdx,
+      x: (idx % cols) * cellW,
+      y: Math.floor(idx / cols) * cellH,
+    }));
+    boxes.push({
+      width: Math.min(cols, singleNodes.length) * cellW + 80,
+      height: Math.ceil(singleNodes.length / cols) * cellH + 60,
+      nodes,
+    });
+  }
+
+  const totalArea = boxes.reduce((acc, b) => acc + (b.width + 110) * (b.height + 110), 0);
+  const targetRowWidth = Math.max(
+    1600,
+    boxes[0]?.width ?? 1600,
+    Math.sqrt(totalArea * 1.8)
+  );
+  const gutter = 110;
+  let cursorX = 120;
+  let cursorY = 120;
+  let rowHeight = 0;
+
+  for (const box of boxes) {
+    if (cursorX > 120 && cursorX + box.width > targetRowWidth) {
+      cursorX = 120;
+      cursorY += rowHeight + gutter;
+      rowHeight = 0;
+    }
+    for (const item of box.nodes) {
+      finalPositions[currentBuses[item.gIdx].id] = {
+        x: Math.round(cursorX + item.x),
+        y: Math.round(cursorY + item.y),
+      };
+    }
+    cursorX += box.width + gutter;
+    rowHeight = Math.max(rowHeight, box.height);
+  }
+
+  return finalPositions;
+}
+
 export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   buses = [],
   lines = [],
@@ -127,8 +758,12 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
   modelName,
 }) => {
   const [viewStyle, setViewStyle] = useState<'orthogonal' | 'direct'>('orthogonal');
-  const [animateFlow, setAnimateFlow] = useState<boolean>(true);
+  const [animateFlowOverride, setAnimateFlowOverride] = useState<{
+    model: string;
+    enabled: boolean;
+  } | null>(null);
   const [showFlowLabels, setShowFlowLabels] = useState<boolean>(true);
+  const [voltageFilter, setVoltageFilter] = useState<number | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [hoveredLineId, setHoveredLineId] = useState<number | null>(null);
 
@@ -165,6 +800,12 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     panRef.current = pan;
   }, [busPositions, buses, lines, scale, pan]);
 
+  // Default animated flow particles off on massive networks (>150 branches) for crisp 60 FPS overview
+  const animateFlow =
+    animateFlowOverride && animateFlowOverride.model === modelName
+      ? animateFlowOverride.enabled
+      : lines.length <= 150;
+
   const trippedSet = useMemo(() => new Set(trippedLines), [trippedLines]);
   const selectedBus = useMemo(
     () => (selectedBusId === null ? null : buses.find((b) => b.id === selectedBusId) ?? null),
@@ -180,290 +821,78 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     return map;
   }, [buses]);
 
-  /**
-   * Computes a compact force-directed busbar layout with BFS circular seeding,
-   * edge-uncrossing, and bounding-box separation. Always uses ALL canonical branches
-   * (regardless of tripped/open breaker state) so topology distances stay deterministic.
-   */
-  const computeLayout = useCallback((): Record<number, Point> => {
-    const currentBuses = busesRef.current;
-    const currentLines = linesRef.current;
-    const N = currentBuses.length;
-    if (N === 0) return {};
-
-    const idToIndex = new Map<number, number>();
-    currentBuses.forEach((b, i) => idToIndex.set(b.id, i));
-
-    const adj: number[][] = Array.from({ length: N }, () => []);
-    const edgePairs: [number, number][] = [];
-    const seenEdges = new Set<string>();
-
-    // Sort branches canonically by ID so layout is deterministic regardless of service state
-    const sortedLines = [...currentLines].sort((a, b) => a.id - b.id);
-    sortedLines.forEach((l) => {
-      const u = idToIndex.get(l.from_bus);
-      const v = idToIndex.get(l.to_bus);
-      if (u !== undefined && v !== undefined && u !== v) {
-        const key = u < v ? `${u}_${v}` : `${v}_${u}`;
-        if (!seenEdges.has(key)) {
-          seenEdges.add(key);
-          adj[u].push(v);
-          adj[v].push(u);
-          edgePairs.push([u, v]);
-        }
-      }
+  // Distinct nominal voltage classes for multi-voltage filtering (e.g. 330 kV vs 132 kV)
+  const voltageClasses = useMemo(() => {
+    const counts = new Map<number, number>();
+    buses.forEach((b) => {
+      const kv = Math.round(b.vn_kv || 330);
+      counts.set(kv, (counts.get(kv) || 0) + 1);
     });
+    return Array.from(counts.entries())
+      .map(([kv, count]) => ({ kv, count }))
+      .sort((a, b) => b.kv - a.kv);
+  }, [buses]);
 
-    const visited = new Set<number>();
-    const bfsOrder: number[] = [];
-    for (let i = 0; i < N; i++) {
-      if (visited.has(i)) continue;
-      const queue = [i];
-      visited.add(i);
-      while (queue.length > 0) {
-        const curr = queue.shift()!;
-        bfsOrder.push(curr);
-        for (const nbr of adj[curr]) {
-          if (!visited.has(nbr)) {
-            visited.add(nbr);
-            queue.push(nbr);
-          }
-        }
-      }
-    }
+  const effectiveVoltageFilter: number | 'ALL' =
+    voltageFilter !== 'ALL' && voltageClasses.some((vc) => vc.kv === voltageFilter)
+      ? voltageFilter
+      : 'ALL';
 
-    // Landscape elliptical BFS seed matching typical widescreen viewport (~1.7:1)
-    const radius = N <= 8 ? 140 : Math.min(440, N * 7.5);
-    const rx = radius * 1.45;
-    const ry = radius * 0.78;
-    const cx = 820;
-    const cy = 500;
+  const visibleBuses = useMemo(() => {
+    if (effectiveVoltageFilter === 'ALL') return buses;
+    return buses.filter((b) => Math.round(b.vn_kv || 330) === effectiveVoltageFilter);
+  }, [buses, effectiveVoltageFilter]);
 
-    const posArr: Point[] = Array.from({ length: N }, () => ({ x: 0, y: 0 }));
-    bfsOrder.forEach((nodeIdx, orderIdx) => {
-      const theta = (orderIdx / N) * 2 * Math.PI;
-      posArr[nodeIdx] = {
-        x: cx + Math.cos(theta) * rx,
-        y: cy + Math.sin(theta) * ry,
-      };
-    });
+  const visibleBusIdSet = useMemo(
+    () => new Set(visibleBuses.map((b) => b.id)),
+    [visibleBuses]
+  );
 
-    const nodeDegree = adj.map((nbrs) => nbrs.length);
-    const idealEdgeLen = N <= 10 ? 145 : Math.max(94, 130 - N * 0.35);
-    const kSq = idealEdgeLen * idealEdgeLen;
-    const iterations = N > 120 ? 65 : N > 30 ? 120 : 95;
-    let temp = Math.min(130, radius * 0.65);
-    const dt = temp / iterations;
-    const minEdgeDist = 56;
-    const enableNodeEdgeRepulsion = N <= 150;
-    const enableEdgeUncrossing = edgePairs.length <= 160;
-
-    for (let it = 0; it < iterations; it++) {
-      const dispX = new Float64Array(N);
-      const dispY = new Float64Array(N);
-
-      // Anisotropic repulsion (slightly wider horizontally for wide busbar labels)
-      for (let i = 0; i < N; i++) {
-        const ix = posArr[i].x;
-        const iy = posArr[i].y;
-        for (let j = i + 1; j < N; j++) {
-          const dx = ix - posArr[j].x;
-          const dy = iy - posArr[j].y;
-          if (Math.abs(dx) > 520 || Math.abs(dy) > 420) continue;
-          const dist = Math.hypot(dx * 0.85, dy * 1.15) || 1.0;
-          if (dist < 480) {
-            const f = (kSq * 0.85) / dist;
-            const fx = (dx / dist) * f;
-            const fy = (dy / dist) * f;
-            dispX[i] += fx;
-            dispY[i] += fy;
-            dispX[j] -= fx;
-            dispY[j] -= fy;
-          }
-        }
-      }
-
-      // Spring attraction along connected corridors (tighter for degree-1 spurs so tails stay compact)
-      for (let e = 0; e < edgePairs.length; e++) {
-        const [u, v] = edgePairs[e];
-        const dx = posArr[v].x - posArr[u].x;
-        const dy = posArr[v].y - posArr[u].y;
-        const dist = Math.hypot(dx, dy) || 1.0;
-        const targetLen =
-          nodeDegree[u] <= 1 || nodeDegree[v] <= 1 ? idealEdgeLen * 0.78 : idealEdgeLen;
-        const f = (dist * dist) / targetLen;
-        const fx = (dx / dist) * f;
-        const fy = (dy / dist) * f;
-        dispX[u] += fx;
-        dispY[u] += fy;
-        dispX[v] -= fx;
-        dispY[v] -= fy;
-      }
-
-      // Gentle landscape-biased centering gravity eliminates empty voids around disconnected/peripheral spurs
-      for (let i = 0; i < N; i++) {
-        dispX[i] += (cx - posArr[i].x) * 0.014;
-        dispY[i] += (cy - posArr[i].y) * 0.026;
-      }
-
-      if (enableNodeEdgeRepulsion) {
-        for (let e = 0; e < edgePairs.length; e++) {
-          const [u, v] = edgePairs[e];
-          const ax = posArr[u].x;
-          const ay = posArr[u].y;
-          const bx = posArr[v].x;
-          const by = posArr[v].y;
-          const abx = bx - ax;
-          const aby = by - ay;
-          const abSq = abx * abx + aby * aby;
-          if (abSq < 1.0) continue;
-
-          const minX = Math.min(ax, bx) - minEdgeDist;
-          const maxX = Math.max(ax, bx) + minEdgeDist;
-          const minY = Math.min(ay, by) - minEdgeDist;
-          const maxY = Math.max(ay, by) + minEdgeDist;
-
-          for (let kIdx = 0; kIdx < N; kIdx++) {
-            if (kIdx === u || kIdx === v) continue;
-            const px = posArr[kIdx].x;
-            const py = posArr[kIdx].y;
-            if (px < minX || px > maxX || py < minY || py > maxY) continue;
-
-            const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / abSq));
-            if (t <= 0.08 || t >= 0.92) continue;
-
-            const diffX = px - (ax + t * abx);
-            const diffY = py - (ay + t * aby);
-            const dist = Math.hypot(diffX, diffY) || 1.0;
-            if (dist < minEdgeDist) {
-              const push = (minEdgeDist - dist) * 1.6;
-              const nx = (diffX / dist) * push;
-              const ny = (diffY / dist) * push;
-              dispX[kIdx] += nx;
-              dispY[kIdx] += ny;
-              dispX[u] -= nx * 0.35 * (1 - t);
-              dispY[u] -= ny * 0.35 * (1 - t);
-              dispX[v] -= nx * 0.35 * t;
-              dispY[v] -= ny * 0.35 * t;
-            }
-          }
-        }
-      }
-
-      if (enableEdgeUncrossing) {
-        for (let i = 0; i < edgePairs.length; i++) {
-          const [u1, v1] = edgePairs[i];
-          for (let j = i + 1; j < edgePairs.length; j++) {
-            const [u2, v2] = edgePairs[j];
-            if (u1 === u2 || u1 === v2 || v1 === u2 || v1 === v2) continue;
-            if (!segmentsIntersect(posArr[u1], posArr[v1], posArr[u2], posArr[v2])) continue;
-
-            const d1x = posArr[v1].x - posArr[u1].x;
-            const d1y = posArr[v1].y - posArr[u1].y;
-            const len1 = Math.hypot(d1x, d1y) || 1;
-            const norm1x = -d1y / len1;
-            const norm1y = d1x / len1;
-
-            const d2x = posArr[v2].x - posArr[u2].x;
-            const d2y = posArr[v2].y - posArr[u2].y;
-            const len2 = Math.hypot(d2x, d2y) || 1;
-            const norm2x = -d2y / len2;
-            const norm2y = d2x / len2;
-
-            const pushMag = 14.0;
-            dispX[u1] += norm2x * pushMag;
-            dispY[u1] += norm2y * pushMag;
-            dispX[v1] += norm2x * pushMag;
-            dispY[v1] += norm2y * pushMag;
-            dispX[u2] += norm1x * pushMag;
-            dispY[u2] += norm1y * pushMag;
-            dispX[v2] += norm1x * pushMag;
-            dispY[v2] += norm1y * pushMag;
-          }
-        }
-      }
-
-      for (let i = 0; i < N; i++) {
-        const dLen = Math.hypot(dispX[i], dispY[i]) || 1.0;
-        const step = Math.min(dLen, temp);
-        posArr[i].x += (dispX[i] / dLen) * step;
-        posArr[i].y += (dispY[i] / dLen) * step;
-      }
-
-      temp -= dt;
-    }
-
-    // Width-aware bounding-box separation so busbars, names, voltages, and symbols never overlap
-    const estHalfW = currentBuses.map((_, idx) =>
-      Math.min(54, Math.max(32, 24 + (nodeDegree[idx] || 1) * 4.5))
+  const visibleLines = useMemo(() => {
+    if (effectiveVoltageFilter === 'ALL') return lines;
+    return lines.filter(
+      (l) => visibleBusIdSet.has(l.from_bus) && visibleBusIdSet.has(l.to_bus)
     );
-    const minDy = 78;
-    const sepPasses = N > 120 ? 18 : 34;
-    for (let pass = 0; pass < sepPasses; pass++) {
-      let moved = false;
-      for (let i = 0; i < N; i++) {
-        for (let j = i + 1; j < N; j++) {
-          const minDx = estHalfW[i] + estHalfW[j] + 44;
-          const dx = posArr[j].x - posArr[i].x;
-          const dy = posArr[j].y - posArr[i].y;
-          const absDx = Math.abs(dx);
-          const absDy = Math.abs(dy);
-          if (absDx < minDx && absDy < minDy) {
-            moved = true;
-            const overlapX = minDx - absDx;
-            const overlapY = minDy - absDy;
-            if (overlapX < overlapY * 1.15) {
-              const pushX = overlapX / 2 + 2;
-              const sign = dx >= 0 ? 1 : -1;
-              posArr[j].x += sign * pushX;
-              posArr[i].x -= sign * pushX;
-            } else {
-              const pushY = overlapY / 2 + 2;
-              const sign = dy >= 0 ? 1 : -1;
-              posArr[j].y += sign * pushY;
-              posArr[i].y -= sign * pushY;
-            }
-          }
-        }
-      }
-      if (!moved) break;
-    }
+  }, [lines, effectiveVoltageFilter, visibleBusIdSet]);
 
-    const finalPositions: Record<number, Point> = {};
-    currentBuses.forEach((b, i) => {
-      finalPositions[b.id] = {
-        x: Math.round(posArr[i].x),
-        y: Math.round(posArr[i].y),
-      };
-    });
-    return finalPositions;
+  const txCount = useMemo(
+    () => lines.filter((l) => l.is_transformer).length,
+    [lines]
+  );
+
+  const computeLayout = useCallback((): Record<number, Point> => {
+    return computeGridLayout(busesRef.current, linesRef.current);
   }, []);
 
-  const handleAutoFit = useCallback(() => {
-    const positions = Object.values(busPositionsRef.current);
-    if (positions.length === 0) return;
+  /** Fits the viewport cleanly around a given subset of bus IDs (or all buses if omitted). */
+  const fitBusIds = useCallback((targetIds?: number[], maxZoom = 1.35) => {
+    const posMap = busPositionsRef.current;
+    const pts = targetIds
+      ? targetIds.map((id) => posMap[id]).filter((p): p is Point => Boolean(p))
+      : Object.values(posMap);
+    if (pts.length === 0) return;
 
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
-    positions.forEach((p) => {
+    pts.forEach((p) => {
       if (p.x < minX) minX = p.x;
       if (p.x > maxX) maxX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.y > maxY) maxY = p.y;
     });
 
-    const padX = 110;
-    const padY = 95;
-    const w = Math.max(120, maxX - minX + padX * 2);
-    const h = Math.max(120, maxY - minY + padY * 2);
+    const padX = 120;
+    const padY = 100;
+    const w = Math.max(160, maxX - minX + padX * 2);
+    const h = Math.max(140, maxY - minY + padY * 2);
     const containerW = containerRef.current?.clientWidth || 1200;
     const containerH = containerRef.current?.clientHeight || 740;
 
-    // Fit entire network cleanly inside viewport without clipping top/bottom
-    const fitScale = Math.min(containerW / w, containerH / h, 1.35);
-    const newScale = Math.max(0.15, fitScale);
+    // Fit full grid down to 6% so 369-bus national networks never clip edges
+    const fitScale = Math.min(containerW / w, containerH / h, maxZoom);
+    const newScale = Math.max(0.06, fitScale);
     const newPan = {
       x: (containerW - (maxX - minX) * newScale) / 2 - minX * newScale,
       y: (containerH - (maxY - minY) * newScale) / 2 - minY * newScale,
@@ -475,6 +904,14 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     panRef.current = newPan;
   }, []);
 
+  const handleAutoFit = useCallback(() => {
+    if (effectiveVoltageFilter === 'ALL') {
+      fitBusIds();
+    } else {
+      fitBusIds(visibleBuses.map((b) => b.id));
+    }
+  }, [effectiveVoltageFilter, visibleBuses, fitBusIds]);
+
   /** Zooms smoothly around the center of the viewport canvas. */
   const zoomByFactor = useCallback((factor: number) => {
     const container = containerRef.current;
@@ -482,7 +919,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     const cy = (container?.clientHeight || 820) / 2;
     const currScale = scaleRef.current;
     const currPan = panRef.current;
-    const nextScale = Math.min(3.5, Math.max(0.25, currScale * factor));
+    const nextScale = Math.min(3.5, Math.max(0.06, currScale * factor));
     const worldX = (cx - currPan.x) / currScale;
     const worldY = (cy - currPan.y) / currScale;
     const nextPan = {
@@ -511,7 +948,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
     const isNewModel = currentModelRef.current !== modelName;
     currentModelRef.current = modelName;
-    const storageKey = `ml4ps_sld_pos_v3_${modelName || 'default'}`;
+    const storageKey = `ml4ps_sld_pos_v4_${modelName || 'default'}`;
 
     const existing = busPositionsRef.current;
     const currentBusList = busesRef.current;
@@ -558,7 +995,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
               busPositionsRef.current = parsed;
               setBusPositions(parsed);
               if (isNewModel) {
-                fitTimer = setTimeout(handleAutoFit, 60);
+                fitTimer = setTimeout(() => fitBusIds(), 60);
               }
               return;
             }
@@ -575,14 +1012,14 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
           localStorage.setItem(storageKey, JSON.stringify(layout));
         } catch {}
       }
-      fitTimer = setTimeout(handleAutoFit, 80);
+      fitTimer = setTimeout(() => fitBusIds(), 80);
     });
 
     return () => {
       cancelAnimationFrame(frameId);
       if (fitTimer) clearTimeout(fitTimer);
     };
-  }, [modelName, busIdSignature, computeLayout, handleAutoFit]);
+  }, [modelName, busIdSignature, computeLayout, fitBusIds]);
 
   // Non-passive wheel zoom centered on cursor
   useEffect(() => {
@@ -610,7 +1047,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
       const currScale = scaleRef.current;
       const currPan = panRef.current;
-      const nextScale = Math.min(3.5, Math.max(0.25, currScale * zoomFactor));
+      const nextScale = Math.min(3.5, Math.max(0.06, currScale * zoomFactor));
 
       const mouseWorldX = (mouseX - currPan.x) / currScale;
       const mouseWorldY = (mouseY - currPan.y) / currScale;
@@ -686,7 +1123,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
         if (typeof window !== 'undefined' && modelName) {
           try {
             localStorage.setItem(
-              `ml4ps_sld_pos_v3_${modelName}`,
+              `ml4ps_sld_pos_v4_${modelName}`,
               JSON.stringify(busPositionsRef.current)
             );
           } catch {}
@@ -727,29 +1164,40 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
   const handleResetLayout = () => {
     if (typeof window !== 'undefined' && modelName) {
-      localStorage.removeItem(`ml4ps_sld_pos_v3_${modelName}`);
+      localStorage.removeItem(`ml4ps_sld_pos_v4_${modelName}`);
     }
     const fresh = computeLayout();
     setBusPositions(fresh);
     busPositionsRef.current = fresh;
     if (typeof window !== 'undefined' && modelName) {
       try {
-        localStorage.setItem(`ml4ps_sld_pos_v3_${modelName}`, JSON.stringify(fresh));
+        localStorage.setItem(`ml4ps_sld_pos_v4_${modelName}`, JSON.stringify(fresh));
       } catch {}
     }
-    setTimeout(handleAutoFit, 60);
+    setTimeout(() => fitBusIds(), 60);
   };
 
   const handleSearchSelect = (busId: number) => {
+    const bus = busById.get(busId);
+    if (
+      bus &&
+      effectiveVoltageFilter !== 'ALL' &&
+      Math.round(bus.vn_kv || 330) !== effectiveVoltageFilter
+    ) {
+      setVoltageFilter('ALL');
+    }
     const pos = busPositions[busId];
     if (pos && containerRef.current) {
       const containerW = containerRef.current.clientWidth;
       const containerH = containerRef.current.clientHeight;
+      const targetScale = Math.max(scaleRef.current, 0.9);
       const nextPan = {
-        x: containerW / 2 - pos.x * scale,
-        y: containerH / 2 - pos.y * scale,
+        x: containerW / 2 - pos.x * targetScale,
+        y: containerH / 2 - pos.y * targetScale,
       };
+      setScale(targetScale);
       setPan(nextPan);
+      scaleRef.current = targetScale;
       panRef.current = nextPan;
       setSelectedBusId(busId);
     }
@@ -922,6 +1370,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
     // Track occupied horizontal channels so distinct corridors never stack on the same Y
     const usedHorizChannels: Array<{ y: number; xMin: number; xMax: number }> = [];
+    const enableChannelStagger = sorted.length <= 220;
 
     const resolveClearMidY = (
       candidateY: number,
@@ -939,9 +1388,11 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
             return true;
           }
         }
-        for (const ch of usedHorizChannels) {
-          if (ch.xMax + 8 >= xMin && ch.xMin - 8 <= xMax && Math.abs(ch.y - yVal) < 11) {
-            return true;
+        if (enableChannelStagger) {
+          for (const ch of usedHorizChannels) {
+            if (ch.xMax + 8 >= xMin && ch.xMin - 8 <= xMax && Math.abs(ch.y - yVal) < 11) {
+              return true;
+            }
           }
         }
         return false;
@@ -949,7 +1400,8 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
       let bestY = candidateY;
       if (isBlocked(bestY)) {
-        for (let step = 1; step <= 8; step++) {
+        const maxSteps = enableChannelStagger ? 8 : 5;
+        for (let step = 1; step <= maxSteps; step++) {
           const up = candidateY - step * 13;
           if (!isBlocked(up)) {
             bestY = up;
@@ -962,7 +1414,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
           }
         }
       }
-      if (xMax - xMin > 12) {
+      if (enableChannelStagger && xMax - xMin > 12) {
         usedHorizChannels.push({ y: bestY, xMin, xMax });
       }
       return bestY;
@@ -1098,177 +1550,346 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
     return map;
   }, [lines, busPositions, viewStyle, busHalfWidths, multiLineOffsets, parallelMeta]);
 
+  // Regional hub / island quick-jump targets for large or multi-island grids
+  const focusRegions = useMemo(() => {
+    if (buses.length <= 80) return [];
+    const adjIds = new Map<number, number[]>();
+    const txHubSet = new Set<number>();
+    buses.forEach((b) => adjIds.set(b.id, []));
+    lines.forEach((l) => {
+      adjIds.get(l.from_bus)?.push(l.to_bus);
+      adjIds.get(l.to_bus)?.push(l.from_bus);
+      if (l.is_transformer) {
+        const bF = busById.get(l.from_bus);
+        const bT = busById.get(l.to_bus);
+        if ((bF?.vn_kv ?? 0) >= (bT?.vn_kv ?? 0)) txHubSet.add(l.from_bus);
+        else txHubSet.add(l.to_bus);
+      }
+    });
+
+    // Check connected components first
+    const visited = new Set<number>();
+    const comps: number[][] = [];
+    for (const b of buses) {
+      if (visited.has(b.id)) continue;
+      const comp: number[] = [];
+      const q = [b.id];
+      visited.add(b.id);
+      while (q.length > 0) {
+        const curr = q.shift()!;
+        comp.push(curr);
+        for (const nbr of adjIds.get(curr) || []) {
+          if (!visited.has(nbr)) {
+            visited.add(nbr);
+            q.push(nbr);
+          }
+        }
+      }
+      comps.push(comp);
+    }
+
+    if (comps.filter((c) => c.length >= 2).length > 1) {
+      return comps
+        .filter((c) => c.length >= 2)
+        .sort((a, b) => b.length - a.length)
+        .slice(0, 16)
+        .map((c) => {
+          const hubId = c.reduce((best, id) =>
+            (adjIds.get(id)?.length || 0) > (adjIds.get(best)?.length || 0) ? id : best
+          );
+          const hub = busById.get(hubId);
+          return {
+            id: `comp-${hubId}`,
+            label: `${hub?.name || `Bus #${hubId}`} (${Math.round(hub?.vn_kv || 132)} kV • ${c.length})`,
+            busIds: c,
+          };
+        });
+    }
+
+    // Single connected large grid -> top HV transformer / high-degree regional hubs (2-hop neighborhood)
+    const maxKv = Math.max(...buses.map((b) => Math.round(b.vn_kv || 330)));
+    const candidates = buses.filter(
+      (b) =>
+        txHubSet.has(b.id) ||
+        (Math.round(b.vn_kv || 330) >= maxKv * 0.8 && (adjIds.get(b.id)?.length || 0) >= 4)
+    );
+
+    const regions = candidates.map((hub) => {
+      const hood = new Set<number>([hub.id]);
+      const hop1 = adjIds.get(hub.id) || [];
+      hop1.forEach((n1) => {
+        hood.add(n1);
+        (adjIds.get(n1) || []).forEach((n2) => hood.add(n2));
+      });
+      return {
+        id: `hub-${hub.id}`,
+        label: `${hub.name} Area (${hood.size} buses)`,
+        busIds: Array.from(hood),
+      };
+    });
+
+    regions.sort((a, b) => b.busIds.length - a.busIds.length);
+    return regions.slice(0, 18);
+  }, [buses, lines, busById]);
+
+  const showDetailedBadges = showFlowLabels && scale >= 0.32;
+  const showBusSubLabels = scale >= 0.22;
+  const maxGridKv = voltageClasses[0]?.kv ?? 330;
+
   return (
     <div className="space-y-3 max-w-7xl mx-auto py-1">
       {/* Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between pb-2.5 border-b border-slate-200 gap-3">
-        <div>
-          <p className="text-xs text-slate-600 font-semibold">
-            {modelName} • {buses.length} Substations • {lines.length} Branches
-          </p>
-        </div>
+      <div className="flex flex-col gap-2.5 pb-2.5 border-b border-slate-200">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs text-slate-600 font-semibold">
+              {modelName} • {visibleBuses.length}
+              {effectiveVoltageFilter !== 'ALL' ? `/${buses.length}` : ''} Substations •{' '}
+              {visibleLines.length}
+              {effectiveVoltageFilter !== 'ALL' ? `/${lines.length}` : ''} Branches
+              {txCount > 0 && effectiveVoltageFilter === 'ALL' ? ` (${txCount} Tx)` : ''}
+            </p>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Substation Search */}
-          <div className="relative">
-            <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Search Substation..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-[#500b50] w-44 font-bold text-slate-800"
-            />
-            {searchQuery && (
-              <div className="absolute top-full left-0 mt-1 w-64 bg-white border border-slate-200 rounded-xl shadow-xl z-50 max-h-52 overflow-y-auto divide-y divide-slate-100">
-                {buses
-                  .filter(
-                    (b) =>
-                      b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                      String(b.id).includes(searchQuery)
-                  )
-                  .map((b) => (
-                    <button
-                      key={b.id}
-                      onClick={() => {
-                        handleSearchSelect(b.id);
-                        setSearchQuery('');
-                      }}
-                      className="w-full text-left px-3 py-2 text-xs hover:bg-slate-50 flex items-center justify-between font-bold"
-                    >
-                      <span className="text-slate-900 truncate">{b.name}</span>
-                      <span className="font-mono text-slate-400 text-[10px]">#{b.id}</span>
-                    </button>
-                  ))}
+            {/* Voltage-Level Filter Pills (shown for multi-voltage 330/132 kV networks) */}
+            {voltageClasses.length > 1 && (
+              <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-bold">
+                <button
+                  onClick={() => {
+                    setVoltageFilter('ALL');
+                    setTimeout(() => fitBusIds(), 20);
+                  }}
+                  className={`px-2 py-0.5 rounded-md transition ${
+                    effectiveVoltageFilter === 'ALL'
+                      ? 'bg-[#500b50] text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All ({buses.length})
+                </button>
+                {voltageClasses.map((vc) => (
+                  <button
+                    key={vc.kv}
+                    onClick={() => {
+                      setVoltageFilter(vc.kv);
+                      const ids = buses
+                        .filter((b) => Math.round(b.vn_kv || 330) === vc.kv)
+                        .map((b) => b.id);
+                      setTimeout(() => fitBusIds(ids), 20);
+                    }}
+                    className={`px-2 py-0.5 rounded-md transition ${
+                      effectiveVoltageFilter === vc.kv
+                        ? 'bg-[#500b50] text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {vc.kv} kV ({vc.count})
+                  </button>
+                ))}
               </div>
+            )}
+
+            {/* Regional Hub Quick-Jump for Large / Multi-Island Grids */}
+            {focusRegions.length > 0 && (
+              <select
+                aria-label="Focus Regional Hub"
+                defaultValue=""
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) return;
+                  if (val === '__ALL__') {
+                    setVoltageFilter('ALL');
+                    setTimeout(() => fitBusIds(), 20);
+                  } else {
+                    const target = focusRegions.find((r) => r.id === val);
+                    if (target) {
+                      setVoltageFilter('ALL');
+                      setTimeout(() => fitBusIds(target.busIds, 1.05), 20);
+                    }
+                  }
+                  e.target.value = '';
+                }}
+                className="px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#500b50]"
+              >
+                <option value="">Focus Region...</option>
+                <option value="__ALL__">Full Grid Overview</option>
+                {focusRegions.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
             )}
           </div>
 
-          {trippedLines.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Substation Search */}
+            <div className="relative">
+              <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Search Substation..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-[#500b50] w-44 font-bold text-slate-800"
+              />
+              {searchQuery && (
+                <div className="absolute top-full left-0 mt-1 w-64 bg-white border border-slate-200 rounded-xl shadow-xl z-50 max-h-52 overflow-y-auto divide-y divide-slate-100">
+                  {buses
+                    .filter(
+                      (b) =>
+                        b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+                        String(b.id).includes(searchQuery)
+                    )
+                    .map((b) => (
+                      <button
+                        key={b.id}
+                        onClick={() => {
+                          handleSearchSelect(b.id);
+                          setSearchQuery('');
+                        }}
+                        className="w-full text-left px-3 py-2 text-xs hover:bg-slate-50 flex items-center justify-between font-bold"
+                      >
+                        <span className="text-slate-900 truncate">
+                          {b.name}{' '}
+                          <span className="text-[10px] font-semibold text-slate-400">
+                            ({Math.round(b.vn_kv || 330)}kV)
+                          </span>
+                        </span>
+                        <span className="font-mono text-slate-400 text-[10px]">#{b.id}</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+
+            {trippedLines.length > 0 && (
+              <button
+                onClick={resetTrippedLines}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition shadow-2xs"
+                title="Reclose all tripped breakers"
+              >
+                <Power className="h-3.5 w-3.5" />
+                <span>Reclose All ({trippedLines.length})</span>
+              </button>
+            )}
+
+            {/* Flow Animation & Value Toggles */}
             <button
-              onClick={resetTrippedLines}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition shadow-2xs"
-              title="Reclose all tripped breakers"
-            >
-              <Power className="h-3.5 w-3.5" />
-              <span>Reclose All ({trippedLines.length})</span>
-            </button>
-          )}
-
-          {/* Flow Animation & Value Toggles */}
-          <button
-            onClick={() => setAnimateFlow((v) => !v)}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition shadow-2xs ${
-              animateFlow
-                ? 'border-blue-300 bg-blue-50 text-blue-800'
-                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-            }`}
-            title="Toggle animated power-flow direction markers"
-          >
-            <Play className="h-3.5 w-3.5" />
-            <span>Flow</span>
-          </button>
-
-          <button
-            onClick={() => setShowFlowLabels((v) => !v)}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition shadow-2xs ${
-              showFlowLabels
-                ? 'border-purple-300 bg-purple-50 text-[#500b50]'
-                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-            }`}
-            title="Toggle MW power-flow value badges on branches"
-          >
-            <Tag className="h-3.5 w-3.5" />
-            <span>MW</span>
-          </button>
-
-          {/* Line Routing Style */}
-          <div className="flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold shadow-2xs">
-            <button
-              onClick={() => setViewStyle('orthogonal')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition ${
-                viewStyle === 'orthogonal'
-                  ? 'bg-[#500b50] text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
+              onClick={() =>
+                setAnimateFlowOverride({ model: modelName, enabled: !animateFlow })
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition shadow-2xs ${
+                animateFlow
+                  ? 'border-blue-300 bg-blue-50 text-blue-800'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
               }`}
+              title="Toggle animated power-flow direction markers"
             >
-              <Layers className="h-3.5 w-3.5" />
-              <span>Orthogonal</span>
+              <Play className="h-3.5 w-3.5" />
+              <span>Flow</span>
             </button>
+
             <button
-              onClick={() => setViewStyle('direct')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition ${
-                viewStyle === 'direct'
-                  ? 'bg-[#500b50] text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
+              onClick={() => setShowFlowLabels((v) => !v)}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition shadow-2xs ${
+                showFlowLabels
+                  ? 'border-purple-300 bg-purple-50 text-[#500b50]'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
               }`}
+              title="Toggle MW power-flow value badges on branches"
             >
-              <Compass className="h-3.5 w-3.5" />
-              <span>Direct</span>
+              <Tag className="h-3.5 w-3.5" />
+              <span>MW</span>
             </button>
-          </div>
 
-          <button
-            onClick={handleResetLayout}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition shadow-2xs"
-            title="Recalculate automatic bus layout"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset</span>
-          </button>
+            {/* Line Routing Style */}
+            <div className="flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold shadow-2xs">
+              <button
+                onClick={() => setViewStyle('orthogonal')}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition ${
+                  viewStyle === 'orthogonal'
+                    ? 'bg-[#500b50] text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>Orthogonal</span>
+              </button>
+              <button
+                onClick={() => setViewStyle('direct')}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition ${
+                  viewStyle === 'direct'
+                    ? 'bg-[#500b50] text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5" />
+                <span>Direct</span>
+              </button>
+            </div>
 
-          {/* Explicit Zoom Controls: - | % | + | Fit */}
-          <div className="flex items-center rounded-xl border border-slate-200 bg-white p-0.5 shadow-2xs text-xs font-mono font-bold text-slate-700">
             <button
-              onClick={() => zoomByFactor(0.85)}
-              className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600"
-              title="Zoom Out"
+              onClick={handleResetLayout}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition shadow-2xs"
+              title="Recalculate automatic bus layout"
             >
-              <ZoomOut className="h-3.5 w-3.5" />
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset</span>
             </button>
-            <span className="px-2 tabular-nums text-[11px]">{Math.round(scale * 100)}%</span>
-            <button
-              onClick={() => zoomByFactor(1.18)}
-              className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600"
-              title="Zoom In"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={handleAutoFit}
-              className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 border-l border-slate-200 ml-0.5 pl-2"
-              title="Fit Network to View"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
 
-          {/* Exports */}
-          <div className="flex items-center rounded-xl border border-slate-200 bg-white p-0.5 shadow-2xs text-xs font-bold">
-            <button
-              onClick={exportAsPNG}
-              className="flex items-center gap-1 px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 transition"
-              title="Export PNG"
-            >
-              <ImageIcon className="h-3.5 w-3.5 text-cyan-600" />
-              <span>PNG</span>
-            </button>
-            <button
-              onClick={exportAsSVG}
-              className="flex items-center gap-1 px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 transition border-l border-slate-200"
-              title="Export SVG"
-            >
-              <Download className="h-3.5 w-3.5 text-emerald-600" />
-              <span>SVG</span>
-            </button>
-            <button
-              onClick={exportAsCSV}
-              className="flex items-center gap-1 px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 transition border-l border-slate-200"
-              title="Export CSV Telemetry"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
-              <span>CSV</span>
-            </button>
+            {/* Explicit Zoom Controls: - | % | + | Fit */}
+            <div className="flex items-center rounded-xl border border-slate-200 bg-white p-0.5 shadow-2xs text-xs font-mono font-bold text-slate-700">
+              <button
+                onClick={() => zoomByFactor(0.85)}
+                className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600"
+                title="Zoom Out"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
+              <span className="px-2 tabular-nums text-[11px]">{Math.round(scale * 100)}%</span>
+              <button
+                onClick={() => zoomByFactor(1.18)}
+                className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600"
+                title="Zoom In"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={handleAutoFit}
+                className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 border-l border-slate-200 ml-0.5 pl-2"
+                title="Fit Network to View"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Exports */}
+            <div className="flex items-center rounded-xl border border-slate-200 bg-white p-0.5 shadow-2xs text-xs font-bold">
+              <button
+                onClick={exportAsPNG}
+                className="flex items-center gap-1 px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 transition"
+                title="Export PNG"
+              >
+                <ImageIcon className="h-3.5 w-3.5 text-cyan-600" />
+                <span>PNG</span>
+              </button>
+              <button
+                onClick={exportAsSVG}
+                className="flex items-center gap-1 px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 transition border-l border-slate-200"
+                title="Export SVG"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-600" />
+                <span>SVG</span>
+              </button>
+              <button
+                onClick={exportAsCSV}
+                className="flex items-center gap-1 px-2.5 py-1.5 hover:bg-slate-100 rounded text-slate-700 transition border-l border-slate-200"
+                title="Export CSV Telemetry"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
+                <span>CSV</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1306,7 +1927,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
 
             <g transform={`translate(${pan.x}, ${pan.y}) scale(${scale})`}>
               {/* Transmission Lines, Transformers, Animated Flow Arrows & Inline Breakers */}
-              {lines.map((line) => {
+              {visibleLines.map((line) => {
                 const geom = branchGeometries.get(line.id);
                 if (!geom) return null;
 
@@ -1469,7 +2090,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                       )}
 
                       {/* Compact MW / OPEN telemetry pill positioned cleanly beside the breaker */}
-                      {showFlowLabels && geom.pixelLength >= 80 && (
+                      {showDetailedBadges && geom.pixelLength >= 80 && (
                         <g transform={geom.textFlipped ? 'translate(0, -12) rotate(180)' : 'translate(0, -12)'}>
                           <rect
                             x="-22"
@@ -1509,7 +2130,7 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
               })}
 
               {/* IEEE Busbars with Generator / Load Symbols & V∠θ Telemetry */}
-              {buses.map((bus) => {
+              {visibleBuses.map((bus) => {
                 const pos = busPositions[bus.id];
                 if (!pos) return null;
 
@@ -1623,17 +2244,19 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                           stroke="#1e293b"
                           strokeWidth="1.7"
                         />
-                        <text
-                          x={genX}
-                          y={genY - 15}
-                          textAnchor="middle"
-                          fontSize="8.5"
-                          fill="#0f766e"
-                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                          fontWeight="800"
-                        >
-                          {Math.abs(bus.p_mw ?? 0).toFixed(0)} MW
-                        </text>
+                        {showDetailedBadges && (
+                          <text
+                            x={genX}
+                            y={genY - 15}
+                            textAnchor="middle"
+                            fontSize="8.5"
+                            fill="#0f766e"
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                            fontWeight="800"
+                          >
+                            {Math.abs(bus.p_mw ?? 0).toFixed(0)} MW
+                          </text>
+                        )}
                       </g>
                     )}
 
@@ -1651,17 +2274,19 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                         <g transform={`translate(${loadEndX}, ${loadEndY}) rotate(${loadAngleDeg})`}>
                           <polygon points="0,-4 8,0 0,4" fill="#334155" />
                         </g>
-                        <text
-                          x={loadEndX + Math.cos(loadAngle) * 14}
-                          y={loadEndY + Math.sin(loadAngle) * 14 + 3}
-                          textAnchor="middle"
-                          fontSize="8"
-                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                          fontWeight="800"
-                          fill="#475569"
-                        >
-                          {Math.max(0, bus.p_mw ?? 0).toFixed(0)} MW
-                        </text>
+                        {showDetailedBadges && (
+                          <text
+                            x={loadEndX + Math.cos(loadAngle) * 14}
+                            y={loadEndY + Math.sin(loadAngle) * 14 + 3}
+                            textAnchor="middle"
+                            fontSize="8"
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                            fontWeight="800"
+                            fill="#475569"
+                          >
+                            {Math.max(0, bus.p_mw ?? 0).toFixed(0)} MW
+                          </text>
+                        )}
                       </g>
                     )}
 
@@ -1678,45 +2303,51 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
                       className={isDragging ? 'filter drop-shadow-md' : 'group-hover:filter drop-shadow-xs'}
                     />
 
-                    {/* Bus Substation Name (with crisp white halo so nearby lines never obscure text) */}
-                    <text
-                      x="0"
-                      y="-9"
-                      textAnchor="middle"
-                      fontSize="9.5"
-                      fontFamily="system-ui, -apple-system, sans-serif"
-                      fontWeight="800"
-                      fill={isSelected ? '#500b50' : '#0f172a'}
-                      stroke="#ffffff"
-                      strokeWidth="3.2"
-                      paintOrder="stroke"
-                    >
-                      {bus.name}
-                    </text>
+                    {/* Bus Substation Name (always shown for HV backbone, selected bus, or zoomed-in views) */}
+                    {(showBusSubLabels ||
+                      isSelected ||
+                      Math.round(bus.vn_kv || 330) >= maxGridKv * 0.8) && (
+                      <text
+                        x="0"
+                        y="-9"
+                        textAnchor="middle"
+                        fontSize={Math.round(bus.vn_kv || 330) >= maxGridKv * 0.8 ? '10' : '9'}
+                        fontFamily="system-ui, -apple-system, sans-serif"
+                        fontWeight="800"
+                        fill={isSelected ? '#500b50' : '#0f172a'}
+                        stroke="#ffffff"
+                        strokeWidth="3.2"
+                        paintOrder="stroke"
+                      >
+                        {bus.name}
+                      </text>
+                    )}
 
                     {/* Live V∠θ Telemetry */}
-                    <text
-                      x="0"
-                      y="16"
-                      textAnchor="middle"
-                      fontSize="8"
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                      fontWeight="800"
-                      fill={
-                        isIsolated
-                          ? '#94a3b8'
-                          : isUnder
-                          ? '#dc2626'
-                          : isOver
-                          ? '#b45309'
-                          : '#1d4f91'
-                      }
-                      stroke="#ffffff"
-                      strokeWidth="3"
-                      paintOrder="stroke"
-                    >
-                      {isIsolated ? 'ISOLATED' : `${vVal.toFixed(3)}∠${vaVal.toFixed(1)}°`}
-                    </text>
+                    {(showBusSubLabels || isSelected) && (
+                      <text
+                        x="0"
+                        y="16"
+                        textAnchor="middle"
+                        fontSize="8"
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        fontWeight="800"
+                        fill={
+                          isIsolated
+                            ? '#94a3b8'
+                            : isUnder
+                            ? '#dc2626'
+                            : isOver
+                            ? '#b45309'
+                            : '#1d4f91'
+                        }
+                        stroke="#ffffff"
+                        strokeWidth="3"
+                        paintOrder="stroke"
+                      >
+                        {isIsolated ? 'ISOLATED' : `${vVal.toFixed(3)}∠${vaVal.toFixed(1)}°`}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -1805,6 +2436,15 @@ export const SingleLineDiagram: React.FC<SingleLineDiagramProps> = ({
               <span className="h-2.5 w-2.5 rounded-[2px] border-2 border-rose-600 bg-white" />
               <span>Open CB</span>
             </span>
+            {txCount > 0 && (
+              <span className="flex items-center gap-1.5 font-semibold">
+                <span className="inline-flex items-center">
+                  <span className="h-2.5 w-2.5 rounded-full border-2 border-[#500b50] bg-white" />
+                  <span className="-ml-1 h-2.5 w-2.5 rounded-full border-2 border-sky-600 bg-white/80" />
+                </span>
+                <span>330/132 kV Tx</span>
+              </span>
+            )}
             <span className="flex items-center gap-1.5 font-semibold">
               <span className="text-blue-700 font-black">▶</span>
               <span>Real Power Flow (MW)</span>
